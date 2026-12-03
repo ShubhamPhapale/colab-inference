@@ -1,3 +1,4 @@
 *.gguf
 *.tar.gz
 logs/
+__pycache__/

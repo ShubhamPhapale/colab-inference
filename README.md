@@ -1,27 +1,66 @@
 # colab-inference
 
-Run **Qwen3.8-27B (dense)** on a free **Google Colab T4** as a private, OpenAI-compatible API, and use it from **opencode** on your Mac for agentic coding. Restarts are one click: same URL, same key, nothing to change on the Mac.
+Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100) as a **private API**, and use it for agentic coding from your Mac with **opencode**, **Claude Code** or **Codex**. Restarts are one click: same URL, same key, nothing to change on the Mac.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShubhamPhapale/colab-inference/blob/main/Qwen3.8-27B-Colab-Server.ipynb)
-
-> 🚧 Benchmarks and final tuned defaults (context size, batch size) are still being measured on a T4. See [Performance](#performance).
 
 ## How it works
 
 ```
-Mac: opencode ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.app ──tunnel──▶ Colab T4: llama-server (Qwen3.8-27B)
+Mac: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.app ──▶ notebook GPU: llama-server
 ```
 
-- **llama.cpp `llama-server`**, built for the T4's sm_75. The official CUDA binaries skip sm_75, so the build is published as a [Release](../../releases) here and a restart just downloads it.
-- **[bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF)**, IQ3_XS quant (12.8 GB): the largest that leaves room for a usable context on the 15 GB T4. Q4 quants don't fit. MTP speculative decoding is on.
-- **ngrok free static domain**: a stable HTTPS URL. Without ngrok it falls back to a Cloudflare quick tunnel, whose URL changes on every restart.
-- **Supervisor**: the notebook cell keeps running and restarts llama-server or the tunnel if either dies. If a config fails to load it falls back step by step (MTP off, then a smaller context).
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`**: the best engine for a T4. vLLM and SGLang can't fit a 27B model in 15 GB, and ExLlama needs newer GPUs. It serves three APIs at once:
+  - `/v1/chat/completions`: OpenAI Chat, for opencode
+  - `/v1/messages`: Anthropic, for Claude Code
+  - `/v1/responses`: OpenAI Responses, for Codex
+- **Official prebuilt llama.cpp binary.** On a T4 the NVIDIA driver compiles its kernels on first start (about 1–3 min); nothing else to build.
+- **[bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF)**, with the quant chosen automatically for your GPU (below).
+- **MTP speculative decoding**: the model's built-in draft head roughly **doubles generation speed**.
+- **ngrok free static domain**: the same HTTPS URL forever. Without ngrok it falls back to a Cloudflare quick tunnel, whose URL changes every restart.
+- **Supervisor**: the notebook cell stays running and restarts llama-server or the tunnel if either dies.
+
+### Adapts to the hardware it lands on
+The script reads the GPUs, then picks the best quant and context that fit. It uses the model's real memory math (16 of 64 layers are full attention, about 35 KB of KV cache per token), calibrated on a T4.
+
+| Where | GPU | Picks | Status |
+|---|---|---|---|
+| Colab free | 1× T4 15 GB | IQ3_XS, **48k** context | ✅ measured below |
+| Kaggle | 2× T4 | Q4_K_M, 128k context | planned, not yet run |
+| Kaggle | P100 16 GB | IQ3_XS, 64k context | planned, not yet run |
+| Colab Pro | L4 24 GB | Q4_K_M, 128k context | planned, not yet run |
+| Colab Pro | A100 | Q8_0, 128k context | planned, not yet run |
+
+Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed than they add quality. Override with env vars: `QWEN_QUANT=Q4_K_M`, `QWEN_CTX=32768`, `QWEN_REASONING=medium`.
+
+## Performance (measured, Colab T4, IQ3_XS, 48k context)
+
+| | |
+|---|---|
+| Generation, **with MTP** | **12–13.6 tok/s** (6.2 tok/s without MTP) |
+| Prompt processing | 190–270 tok/s |
+| Follow-up turn on a 25k-token conversation (cached) | **~6 s** before it starts answering |
+| Same 25k prompt from scratch | ~2 min |
+| Full 48.6k-token prompt | ran fine, no out-of-memory error |
+| VRAM | 14.7 / 14.9 GB |
+| Start, model and kernels already on disk | ~1.5–2 min |
+| Start on a fresh runtime | ~8–10 min (4 min model download + kernel compile + load) |
+| Tool calls via chat, messages, responses | ✅ all correct, also through the tunnel |
+
+**Why not faster?** A dense 27B model reads all 12.8 GB of weights for every generated token. The T4 has 320 GB/s of memory bandwidth and a 70 W power cap, which holds it around 950–1140 MHz instead of 1590 MHz. That puts the ceiling at roughly 7 tok/s for plain decoding, and MTP doubles it. Agentic coding mostly waits on prompt processing, and that's handled by prompt caching: after the first turn, each step only processes the new tokens. For more speed you need a bigger GPU (L4/A100), and the script then picks better settings by itself.
+
+### Tuned for agentic coding
+- Two server slots sharing one KV pool, so side requests (titles, summaries) **don't evict the main session's prompt cache**. Verified: a follow-up turn reused 24,933 of 24,961 tokens after a side request.
+- 8-bit KV cache plus flash attention: twice the context per GB. A host-RAM prompt cache adds more headroom.
+- Prompt batch size 1024 for faster prompt processing.
+- Reasoning effort `low` by default, because thinking tokens are expensive on a T4. Raise it with `QWEN_REASONING`.
+- Qwen's recommended sampling: temp 0.6, top_p 0.95, top_k 20.
 
 ## One-time setup (about 5 min)
 
-1. **ngrok**: sign up free at [ngrok.com](https://ngrok.com). Copy your [authtoken](https://dashboard.ngrok.com/get-started/your-authtoken), and claim your free static domain under **Domains**.
+1. **ngrok**: sign up free at [ngrok.com](https://ngrok.com). Copy your [authtoken](https://dashboard.ngrok.com/get-started/your-authtoken) and claim your free static domain under **Domains**.
 2. **API key**: on your Mac run `openssl rand -hex 32` and copy the output.
-3. **Colab Secrets**: open the notebook (badge above) and click 🔑 in the left sidebar. Add these, with **Notebook access** on:
+3. **Notebook secrets**: these are tied to your account and survive every restart. Add the following:
 
    | Secret | Value |
    |---|---|
@@ -30,68 +69,87 @@ Mac: opencode ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.ap
    | `NGROK_DOMAIN` | e.g. `your-name.ngrok-free.app` |
    | `HF_TOKEN` | optional: faster Hugging Face downloads |
 
-   Secrets are tied to your Google account and survive every restart.
-4. **Runtime → Change runtime type → T4 GPU.**
-5. **Mac**:
+   - **Colab:** 🔑 in the left sidebar. Turn on **Notebook access** for each secret.
+   - **Kaggle:** Add-ons → Secrets. Also turn on Settings → Internet and set the Accelerator to **GPU T4 x2**.
+4. **GPU runtime**: on Colab, Runtime → Change runtime type → **T4 GPU**.
+5. **Mac**, once:
    ```bash
    echo 'export COLAB_QWEN_KEY="<the key from step 2>"' >> ~/.zshrc && source ~/.zshrc
-   mkdir -p ~/.config/opencode
-   curl -fsSL https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main/opencode.jsonc -o ~/.config/opencode/opencode.jsonc
-   # edit the file: replace YOUR-NGROK-DOMAIN with your domain
+   git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
    ```
+   In the client configs below, replace `YOUR-NGROK-DOMAIN.ngrok-free.app` with your domain.
+
+## Use it from your Mac
+
+The `READY` banner in the notebook prints the URL and the context size. If you use one of the configs below, the URL never changes.
+
+### opencode
+```bash
+mkdir -p ~/.config/opencode && cp ~/colab-inference/clients/opencode.jsonc ~/.config/opencode/opencode.jsonc
+opencode
+```
+
+### Claude Code
+`clients/claude-code.sh` points Claude Code at the server through its Anthropic-compatible API. Use it per-terminal, so your normal Claude login is untouched:
+```bash
+echo 'qclaude() { ( source ~/colab-inference/clients/claude-code.sh && claude "$@" ) }' >> ~/.zshrc && source ~/.zshrc
+qclaude
+```
+Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode.
+
+### Codex
+Merge `clients/codex-config.toml` into `~/.codex/config.toml`, then run `codex`. It uses the Responses API.
+
+### Anything else
+Any OpenAI- or Anthropic-compatible client works:
+- base URL `https://<your-domain>/v1`
+- model `qwen3.8-27b`
+- API key `$COLAB_QWEN_KEY`
+
+Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $COLAB_QWEN_KEY"`
 
 ## Daily use
+1. Open the notebook (badge above) → **Runtime → Run all**.
+2. Wait for `READY`.
+3. Code from your Mac.
 
-1. Open the notebook → **Runtime → Run all**.
-2. Wait for the `READY` banner, a few minutes (mostly the 12.8 GB model download).
-3. Check from the Mac: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $COLAB_QWEN_KEY"`
-4. Run `opencode` in your project.
-
-**If Colab disconnects:** Run all again. Same URL, same key; opencode just retries.
+**If it disconnects:** Run all again. Same URL, same key; your clients just retry.
 
 ### Keeping the Colab session alive
-- Free Colab disconnects after a period without **browser interaction**, roughly 90 min, and caps sessions at about 12 h, often less. A running cell or API traffic does not count as interaction.
+- Free Colab disconnects after a period without **browser interaction**, roughly 90 min, and caps sessions at about 12 h, often less. A running cell or API traffic doesn't count as interaction.
 - Keep the Colab tab open and look at it now and then. Don't let the laptop sleep.
-- If Colab shows **"GPU idle, switch to standard runtime?"**: click **Close**. Never switch, because that wipes the VM.
+- If Colab shows **"GPU idle, switch to standard runtime?"**, click **Close**. Never switch: that wipes the VM.
 - Use it while you're actively coding. Unattended 24/7 serving or auto-clicker scripts go against Colab's free-tier rules and can get your account restricted. For long unattended runs, Colab Pro+ (background execution) is the supported option.
 
 ## Security: only you can use your GPU
-
-- Every request must carry your `QWEN_API_KEY`. Anything else gets `401 Unauthorized`.
+- Every request must carry your key. Anything else gets `401` (verified through the tunnel).
 - A 256-bit random key (`openssl rand -hex 32`) can't be guessed.
-- API only: the built-in web chat UI and the metrics endpoint are disabled.
-- HTTPS end to end through ngrok.
-- Keep the key in Colab Secrets and your Mac's shell profile only. **Never commit it to this repo.**
-- If it leaks: change `QWEN_API_KEY` in Colab Secrets and `COLAB_QWEN_KEY` on the Mac, then Run all. The old key stops working.
+- API only: the built-in web chat UI is disabled, so the root page returns `404`.
+- HTTPS end to end.
+- Keep the key in the notebook secrets and your Mac's shell profile only. **Never commit it to this repo.**
+- If it leaks: change `QWEN_API_KEY` and `COLAB_QWEN_KEY`, then Run all. The old key stops working.
 
-## What survives a Colab restart
-
+## What survives a restart
 | Thing | Lives in | After a restart |
 |---|---|---|
-| Code, notebook, configs | this repo | pulled fresh on every Run all |
-| sm_75 llama.cpp binary | this repo's Releases | downloaded in seconds |
-| Model (12.8 GB) | Hugging Face | re-downloaded, about 4 min |
-| Key, ngrok token, domain | Colab Secrets | kept |
-| Anything in `/content`, logins | the VM | **gone** (not needed) |
-
-## Tuned for agentic coding
-- Two server slots sharing one KV pool, so opencode's side requests (titles, summaries) don't evict the main session's prompt cache.
-- Host-RAM prompt cache, plus llama.cpp context checkpoints for this hybrid-attention model.
-- Reasoning effort `low` by default, because thinking tokens are slow on a T4. Raise `REASONING` in the script for harder tasks.
-- Qwen's recommended sampling: temp 0.6, top_p 0.95, top_k 20.
-
-## Performance
-_To be filled in with measurements on a T4._
+| Code, notebook, client configs | this repo | pulled fresh on every Run all |
+| llama.cpp | official GitHub release | downloaded in seconds |
+| Model | Hugging Face | re-downloaded, about 4 min |
+| Key, ngrok token and domain | notebook secrets | kept |
+| Anything else on the VM | the VM | gone, and not needed |
 
 ## Files
 | File | What |
 |---|---|
-| `Qwen3.8-27B-Colab-Server.ipynb` | Open in Colab → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
-| `qwen_colab_server.py` | Download, start, tunnel, supervise. Settings at the top. |
-| `opencode.jsonc` | Mac opencode config → `~/.config/opencode/opencode.jsonc` |
-| `scripts/build_llama_sm75.sh` | Rebuild the sm_75 binary, e.g. to move to a newer llama.cpp. |
+| `Qwen3.8-27B-Colab-Server.ipynb` | Open → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
+| `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
+| `clients/opencode.jsonc` | opencode provider config |
+| `clients/claude-code.sh` | Claude Code environment variables |
+| `clients/codex-config.toml` | Codex provider config |
 
 ## Troubleshooting
-- Logs on Colab: `/content/llm/logs/llama-server.log`, `/content/llm/logs/tunnel.log`
-- `401` from the Mac: `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.
-- ngrok `ERR_NGROK_...`: check `NGROK_AUTHTOKEN` / `NGROK_DOMAIN`. Only one ngrok session per free account, so close other ngrok sessions.
+- **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`).
+- **`401` from the Mac:** `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.
+- **ngrok `ERR_NGROK_...`:** check `NGROK_AUTHTOKEN` / `NGROK_DOMAIN`. Only one ngrok session per free account, so close other ngrok sessions.
+- **A brand-new Cloudflare fallback URL doesn't resolve:** wait a minute for DNS to propagate.
+- **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.

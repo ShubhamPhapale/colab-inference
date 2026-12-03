@@ -17,9 +17,9 @@
       "headers": { "ngrok-skip-browser-warning": "1" },
       "models": {
         "qwen3.8-27b": {
-          "name": "Qwen3.8 27B (IQ3_XS, Colab T4)",
+          "name": "Qwen3.8 27B (Colab/Kaggle GPU)",
           "capabilities": { "tools": true, "reasoning": { "supported": true } },
-          "limit": { "context": 32768, "output": 8192 }
+          "limit": { "context": 49152, "output": 8192 }   // = context printed in the READY banner
         }
       }
     }

@@ -1,0 +1,12 @@
+# Codex -> your Colab/Kaggle Qwen server (OpenAI Responses API at /v1/responses).
+# Merge into ~/.codex/config.toml  (needs: export COLAB_QWEN_KEY=... in your shell)
+model = "qwen3.8-27b"
+model_provider = "colab"
+model_context_window = 49152          # = context printed in the READY banner
+
+[model_providers.colab]
+name = "Colab Qwen3.8-27B"
+base_url = "https://YOUR-NGROK-DOMAIN.ngrok-free.app/v1"
+env_key = "COLAB_QWEN_KEY"
+wire_api = "responses"
+stream_idle_timeout_ms = 900000       # long prompts take a while on a T4
