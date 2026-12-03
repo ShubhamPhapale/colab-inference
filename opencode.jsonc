@@ -1,0 +1,27 @@
+// Mac: save as ~/.config/opencode/opencode.jsonc
+// then in ~/.zshrc:  export COLAB_QWEN_KEY="<same value as the QWEN_API_KEY Colab secret>"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "colab/qwen3.8-27b",
+  "small_model": "colab/qwen3.8-27b",
+  "providers": {
+    "colab": {
+      "name": "Colab T4 (Qwen3.8-27B)",
+      "env": ["COLAB_QWEN_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://YOUR-NGROK-DOMAIN.ngrok-free.app/v1",
+        "headerTimeout": 900000,   // long prompts take a while to process on a T4
+        "chunkTimeout": 900000
+      },
+      "headers": { "ngrok-skip-browser-warning": "1" },
+      "models": {
+        "qwen3.8-27b": {
+          "name": "Qwen3.8 27B (IQ3_XS, Colab T4)",
+          "capabilities": { "tools": true, "reasoning": { "supported": true } },
+          "limit": { "context": 32768, "output": 8192 }
+        }
+      }
+    }
+  }
+}
