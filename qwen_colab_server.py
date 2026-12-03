@@ -132,7 +132,7 @@ def server_cmd(a):
            "--cache-ram", "4096",                   # host-RAM prompt cache (survives opencode's side requests)
            "--jinja", "--reasoning-effort", REASONING,
            "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
-           "--metrics", "--no-mmproj"]
+           "--no-ui", "--no-mmproj"]   # API only: no web chat page on the public URL
     if a["mtp"]:
         cmd += ["--spec-type", "draft-mtp"]
     return cmd
