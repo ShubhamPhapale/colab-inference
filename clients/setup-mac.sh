@@ -53,9 +53,16 @@ fi
 cat >> "$RC" <<'RCEOF'
 # --- colab-inference (Qwen3.8-27B on Colab/Kaggle) ---
 [ -f ~/.config/colab-qwen/env ] && source ~/.config/colab-qwen/env
-qclaude() { ( source ~/.config/colab-qwen/claude-code.sh && claude "$@" ) }
-qcodex()  { source ~/.config/colab-qwen/env; codex -p colab -c "model_providers.colab.base_url=\"$COLAB_QWEN_URL/v1\"" -c model_context_window=${QWEN_CTX:-49152} "$@"; }
-qcheck()  { source ~/.config/colab-qwen/env; curl -s -m 20 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1"; echo; }
+qctx()    {   # context size of the running server (it depends on the GPU) -> stdout; also syncs opencode's limit
+  source ~/.config/colab-qwen/env
+  local c oc=~/.config/opencode/opencode.jsonc
+  c=$(curl -s -m 8 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1" | grep -o '"n_ctx":[0-9]*' | head -1 | cut -d: -f2)
+  [ -n "$c" ] && [ -f "$oc" ] && sed -i '' -E "s/(\"context\": )[0-9]+/\1$c/" "$oc"
+  echo "${c:-${QWEN_CTX:-49152}}"
+}
+qclaude() { local c; c=$(qctx); ( export QWEN_CTX=$c; source ~/.config/colab-qwen/claude-code.sh && claude "$@" ) }
+qcodex()  { local c; c=$(qctx); source ~/.config/colab-qwen/env; codex -p colab -c "model_providers.colab.base_url=\"$COLAB_QWEN_URL/v1\"" -c model_context_window=$c "$@"; }
+qcheck()  { source ~/.config/colab-qwen/env; curl -s -m 20 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1"; echo; echo "context: $(qctx) tokens (opencode limit synced)"; }
 qurl()    {   # qurl https://<new>.trycloudflare.com   -> point every client at a new server URL
   [ -n "${1:-}" ] || { source ~/.config/colab-qwen/env; echo "$COLAB_QWEN_URL"; return; }
   local u="${1%/}"; u="${u%/v1}"; case "$u" in http*) ;; *) u="https://$u" ;; esac
@@ -93,3 +100,4 @@ echo "  opencode    # model: colab/qwen3.8-27b"
 echo "  qclaude     # Claude Code on your Qwen server (normal 'claude' unchanged)"
 echo "  qcodex      # Codex on your Qwen server (normal 'codex' unchanged)"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
+echo "  (context size is read from the server each time, so a bigger GPU needs no changes here)"

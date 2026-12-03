@@ -324,7 +324,7 @@ def banner(url, a, p):
     print(f"          model    : {MODEL_ALIAS}  ({p['quant']})   context: {a['ctx']} tokens   MTP: {a['mtp']}")
     print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
     print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
-    print(f"  opencode.jsonc: set limit.context to {a['ctx']}")
+    print("  Mac clients read the context size from the server (qctx); nothing to change.")
     if "trycloudflare.com" in url:
         print(f"  Temporary URL. On your Mac run:  qurl {url}")
     print("=" * 72 + "\n", flush=True)

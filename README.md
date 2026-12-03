@@ -74,10 +74,10 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 4. **GPU runtime**: on Colab, Runtime → Change runtime type → **T4 GPU**.
 5. **Mac**, once:
    ```bash
-   echo 'export COLAB_QWEN_KEY="<the key from step 2>"' >> ~/.zshrc && source ~/.zshrc
    git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
+   bash ~/colab-inference/clients/setup-mac.sh     # asks for your ngrok domain + the key from step 2
    ```
-   In the client configs below, replace `YOUR-NGROK-DOMAIN.ngrok-free.app` with your domain.
+   That configures all three clients (details below). For manual setup instead, export `COLAB_QWEN_KEY` and `COLAB_QWEN_URL` (e.g. `https://your-name.ngrok-free.app`, no `/v1`) in `~/.zshrc`.
 
 ## Use it from your Mac
 
@@ -96,7 +96,7 @@ What it does:
 - Stores the key and URL in `~/.config/colab-qwen/env` (readable only by you) and sources it from `~/.zshrc`. Every client reads the URL from this one file.
 - Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
 - Adds a `colab` profile to Codex in its own file, `~/.codex/colab.config.toml`, so your default Codex model stays the default.
-- Adds the `qclaude`, `qcodex`, `qcheck` and `qurl` shortcuts.
+- Adds the `qclaude`, `qcodex`, `qcheck`, `qurl` and `qctx` shortcuts. The context size is read from the server each time, so moving to a bigger GPU needs no changes on the Mac.
 
 Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup-mac.sh`.
 
@@ -116,7 +116,7 @@ opencode
 echo 'qclaude() { ( source ~/colab-inference/clients/claude-code.sh && claude "$@" ) }' >> ~/.zshrc && source ~/.zshrc
 qclaude
 ```
-Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode. The script sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (default 49152, or `QWEN_CTX` if set) so Claude Code knows the real window. Without it, Claude Code assumes 1M tokens and never compacts. Set `QWEN_CTX` if your banner shows a different context.
+Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode. `qclaude` asks the server for its context size and sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to it, so Claude Code knows the real window. Without it, Claude Code assumes 1M tokens and never compacts. Set `QWEN_CTX` if your banner shows a different context.
 
 ### Codex
 Copy `clients/codex-colab.config.toml` to `~/.codex/colab.config.toml` and set your domain in it. Then run `codex -p colab -c model_context_window=49152`. It uses the Responses API. Current Codex reads profiles from `<name>.config.toml`, and it refuses to start if `config.toml` still contains a `[profiles.colab]` table, so remove that table if an older setup added it.
@@ -178,4 +178,5 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - **Claude Code: `Jinja Exception: System message must be at the beginning`:** Qwen's chat template only allows one system message, and Claude Code sends several. The server patches the template at startup (`--chat-template-file`). If you still see this, Run all again so the notebook pulls the latest script.
 - **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup-mac.sh`. It moves the profile into `~/.codex/colab.config.toml`.
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
+- **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.
