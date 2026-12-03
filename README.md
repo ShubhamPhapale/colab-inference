@@ -81,6 +81,26 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 
 ## Use it from your Mac
 
+### Fast path: one command sets up all three clients
+```bash
+git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
+bash ~/colab-inference/clients/setup-mac.sh     # asks for your ngrok domain + API key
+source ~/.zshrc
+qcheck        # lists qwen3.8-27b once the notebook says READY
+opencode      # uses colab/qwen3.8-27b
+qclaude       # Claude Code on your server (plain `claude` unchanged)
+qcodex        # Codex on your server (plain `codex` unchanged)
+```
+What it does:
+- Stores the key and URL in `~/.config/colab-qwen/env` (readable only by you) and sources it from `~/.zshrc`.
+- Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
+- Adds a `colab` profile to Codex, so your default Codex model stays the default.
+- Adds the `qclaude`, `qcodex` and `qcheck` shortcuts.
+
+Re-run it any time to change the key or domain.
+
+Manual setup for each client:
+
 The `READY` banner in the notebook prints the URL and the context size. If you use one of the configs below, the URL never changes.
 
 ### opencode
@@ -98,7 +118,7 @@ qclaude
 Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode.
 
 ### Codex
-Merge `clients/codex-config.toml` into `~/.codex/config.toml`, then run `codex`. It uses the Responses API.
+Append `clients/codex-config.toml` to `~/.codex/config.toml` (it adds a `colab` profile), then run `codex -p colab -c model_context_window=49152`. It uses the Responses API.
 
 ### Anything else
 Any OpenAI- or Anthropic-compatible client works:
@@ -145,7 +165,8 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
 | `clients/opencode.jsonc` | opencode provider config |
 | `clients/claude-code.sh` | Claude Code environment variables |
-| `clients/codex-config.toml` | Codex provider config |
+| `clients/codex-config.toml` | Codex provider and `colab` profile |
+| `clients/setup-mac.sh` | One-shot Mac setup for all three clients |
 
 ## Troubleshooting
 - **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`).
