@@ -1,24 +1,26 @@
 // Mac: save as ~/.config/opencode/opencode.jsonc
-// then in ~/.zshrc:  export COLAB_QWEN_KEY="<same value as the QWEN_API_KEY Colab secret>"
+// then in ~/.zshrc:
+//   export COLAB_QWEN_KEY="<same value as the QWEN_API_KEY Colab secret>"
+//   export COLAB_QWEN_URL="https://YOUR-NGROK-DOMAIN.ngrok-free.app"   (no trailing /v1)
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "colab/qwen3.8-27b",
   "small_model": "colab/qwen3.8-27b",
-  "providers": {
+  "provider": {
     "colab": {
+      "npm": "@ai-sdk/openai-compatible",
       "name": "Colab T4 (Qwen3.8-27B)",
-      "env": ["COLAB_QWEN_KEY"],
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "baseURL": "https://YOUR-NGROK-DOMAIN.ngrok-free.app/v1",
-        "headerTimeout": 900000,   // long prompts take a while to process on a T4
-        "chunkTimeout": 900000
+      "options": {
+        "baseURL": "{env:COLAB_QWEN_URL}/v1",
+        "apiKey": "{env:COLAB_QWEN_KEY}",
+        "headers": { "ngrok-skip-browser-warning": "1" },
+        "timeout": 900000   // long prompts take a while to process on a T4
       },
-      "headers": { "ngrok-skip-browser-warning": "1" },
       "models": {
         "qwen3.8-27b": {
           "name": "Qwen3.8 27B (Colab/Kaggle GPU)",
-          "capabilities": { "tools": true, "reasoning": { "supported": true } },
+          "tool_call": true,
+          "reasoning": true,
           "limit": { "context": 49152, "output": 8192 }   // = context printed in the READY banner
         }
       }

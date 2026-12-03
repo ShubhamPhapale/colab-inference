@@ -1,6 +1,6 @@
 # colab-inference
 
-Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100) as a **private API**, and use it for agentic coding from your Mac with **opencode**, **Claude Code** or **Codex**. Restarts are one click: same URL, same key, nothing to change on the Mac.
+Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100) as a **private API**, and use it for agentic coding from your Mac with **opencode**, **Claude Code** or **Codex**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on the Mac.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShubhamPhapale/colab-inference/blob/main/Qwen3.8-27B-Colab-Server.ipynb)
 
@@ -17,7 +17,7 @@ Mac: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your
 - **Official prebuilt llama.cpp binary.** On a T4 the NVIDIA driver compiles its kernels on first start (about 1–3 min); nothing else to build.
 - **[bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF)**, with the quant chosen automatically for your GPU (below).
 - **MTP speculative decoding**: the model's built-in draft head roughly **doubles generation speed**.
-- **ngrok free static domain**: the same HTTPS URL forever. Without ngrok it falls back to a Cloudflare quick tunnel, whose URL changes every restart.
+- **ngrok free static domain**: the same HTTPS URL forever. If the ngrok secrets are missing or ngrok won't connect, the notebook says why and falls back to a Cloudflare quick tunnel. That URL changes every restart; `qurl <url>` on the Mac switches every client to it.
 - **Supervisor**: the notebook cell stays running and restarts llama-server or the tunnel if either dies.
 
 ### Adapts to the hardware it lands on
@@ -84,24 +84,25 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 ### Fast path: one command sets up all three clients
 ```bash
 git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
-bash ~/colab-inference/clients/setup-mac.sh     # asks for your ngrok domain + API key
+bash ~/colab-inference/clients/setup-mac.sh     # asks for your ngrok domain (or server URL) + API key
 source ~/.zshrc
 qcheck        # lists qwen3.8-27b once the notebook says READY
 opencode      # uses colab/qwen3.8-27b
 qclaude       # Claude Code on your server (plain `claude` unchanged)
 qcodex        # Codex on your server (plain `codex` unchanged)
+qurl <url>    # the notebook printed a different URL? point every client at it
 ```
 What it does:
-- Stores the key and URL in `~/.config/colab-qwen/env` (readable only by you) and sources it from `~/.zshrc`.
+- Stores the key and URL in `~/.config/colab-qwen/env` (readable only by you) and sources it from `~/.zshrc`. Every client reads the URL from this one file.
 - Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
 - Adds a `colab` profile to Codex, so your default Codex model stays the default.
-- Adds the `qclaude`, `qcodex` and `qcheck` shortcuts.
+- Adds the `qclaude`, `qcodex`, `qcheck` and `qurl` shortcuts.
 
-Re-run it any time to change the key or domain.
+Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup-mac.sh`.
 
 Manual setup for each client:
 
-The `READY` banner in the notebook prints the URL and the context size. If you use one of the configs below, the URL never changes.
+The `READY` banner in the notebook prints the URL and the context size. The configs below read the URL from `COLAB_QWEN_URL` (no `/v1`) and the key from `COLAB_QWEN_KEY`, so export both in `~/.zshrc`.
 
 ### opencode
 ```bash
@@ -172,5 +173,8 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`).
 - **`401` from the Mac:** `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.
 - **ngrok `ERR_NGROK_...`:** check `NGROK_AUTHTOKEN` / `NGROK_DOMAIN`. Only one ngrok session per free account, so close other ngrok sessions.
+- **The banner shows a `trycloudflare.com` URL:** ngrok wasn't used, and the line above the banner says why. Run `qurl <that url>` on the Mac for this session, then fix the ngrok secrets for next time.
 - **A brand-new Cloudflare fallback URL doesn't resolve:** wait a minute for DNS to propagate.
+- **Claude Code: `Jinja Exception: System message must be at the beginning`:** Qwen's chat template only allows one system message, and Claude Code sends several. The server patches the template at startup (`--chat-template-file`). If you still see this, Run all again so the notebook pulls the latest script.
+- **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.

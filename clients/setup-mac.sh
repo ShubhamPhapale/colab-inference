@@ -1,60 +1,93 @@
 #!/usr/bin/env bash
 # One-shot Mac setup for the Colab/Kaggle Qwen3.8-27B server.
 #   bash ~/colab-inference/clients/setup-mac.sh
-# Asks for your ngrok domain + API key, then sets up opencode, Claude Code (qclaude) and
-# Codex (qcodex). Safe to re-run (e.g. new key or domain). Backs up configs it replaces.
+#   QWEN_URL=your-name.ngrok-free.app QWEN_KEY=... bash setup-mac.sh     (non-interactive)
+# Sets up opencode, Claude Code (qclaude) and Codex (qcodex). Safe to re-run: press Enter to keep
+# the current URL/key; shortcuts and configs are refreshed, replaced configs are backed up.
+#
+# The server URL lives in ONE place, ~/.config/colab-qwen/env, and every client reads it from there.
+# If the notebook falls back to a Cloudflare quick tunnel (new URL each run), just run:  qurl <new-url>
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CFG="$HOME/.config/colab-qwen"; mkdir -p "$CFG"; chmod 700 "$CFG"
 CTX="${CTX:-49152}"   # context from the READY banner
 
-read -r -p "ngrok domain (e.g. your-name.ngrok-free.app): " DOMAIN
-DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"
-read -r -s -p "API key (the QWEN_API_KEY Colab secret, hidden): " KEY; echo
-[ -n "$DOMAIN" ] && [ -n "$KEY" ] || { echo "domain and key are required"; exit 1; }
-URL="https://$DOMAIN"
-sub() { local s; s="$(cat "$1")"; printf '%s\n' "${s//YOUR-NGROK-DOMAIN.ngrok-free.app/$DOMAIN}"; }
+# current values, so a re-run can keep them
+OLD_URL=""; OLD_KEY=""
+if [ -f "$CFG/env" ]; then
+  OLD_URL="$(sed -n "s/^export COLAB_QWEN_URL='\(.*\)'.*/\1/p" "$CFG/env" | head -1)"
+  OLD_KEY="$(sed -n "s/^export COLAB_QWEN_KEY='\(.*\)'.*/\1/p" "$CFG/env" | head -1)"
+fi
 
-# 1) key + URL in a private env file, sourced from your shell profile
-umask 077
-cat > "$CFG/env" <<ENV
+URL="${QWEN_URL:-}"; KEY="${QWEN_KEY:-}"
+if [ -z "$URL" ]; then
+  read -r -p "Server URL or ngrok domain${OLD_URL:+ [Enter = $OLD_URL]}: " URL
+  URL="${URL:-$OLD_URL}"
+fi
+if [ -z "$KEY" ]; then
+  read -r -s -p "API key, the QWEN_API_KEY notebook secret${OLD_KEY:+ [Enter = keep current]} (hidden): " KEY; echo
+  KEY="${KEY:-$OLD_KEY}"
+fi
+[ -n "$URL" ] && [ -n "$KEY" ] || { echo "URL and key are required"; exit 1; }
+URL="${URL%/}"; URL="${URL%/v1}"; URL="${URL%/}"
+case "$URL" in http://*|https://*) ;; *) URL="https://$URL" ;; esac
+
+backup() { [ -f "$1" ] && cp "$1" "$1.bak.$(date +%s)" && echo "backed up $1" || true; }
+
+# 1) key + URL in a private env file (the single source of truth)
+( umask 077; cat > "$CFG/env" <<ENV
 export COLAB_QWEN_KEY='$KEY'
 export COLAB_QWEN_URL='$URL'
 ENV
-sub "$HERE/claude-code.sh" > "$CFG/claude-code.sh"
-RC="$HOME/.zshrc"; [ -n "${BASH_VERSION:-}" ] && [ "$(basename "${SHELL:-}")" = bash ] && RC="$HOME/.bashrc"
-if ! grep -q "colab-qwen/env" "$RC" 2>/dev/null; then
-  cat >> "$RC" <<'RCEOF'
+)
+cp "$HERE/claude-code.sh" "$CFG/claude-code.sh"
 
+# 2) shell shortcuts: replace any previous colab-inference block, so re-runs pick up fixes
+RC="$HOME/.zshrc"; [ "$(basename "${SHELL:-}")" = bash ] && RC="$HOME/.bashrc"
+touch "$RC"
+if grep -q '^# --- colab-inference' "$RC"; then
+  backup "$RC"
+  awk '/^# --- colab-inference/{skip=1} !skip{print} /^# --- end colab-inference ---/{skip=0}' "$RC" > "$RC.tmp"
+  cat "$RC.tmp" > "$RC"; rm -f "$RC.tmp"
+fi
+cat >> "$RC" <<'RCEOF'
 # --- colab-inference (Qwen3.8-27B on Colab/Kaggle) ---
 [ -f ~/.config/colab-qwen/env ] && source ~/.config/colab-qwen/env
 qclaude() { ( source ~/.config/colab-qwen/claude-code.sh && claude "$@" ) }
-qcodex()  { codex -p colab -c model_context_window=${QWEN_CTX:-49152} "$@"; }
-qcheck()  { curl -s "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1"; echo; }
+qcodex()  { source ~/.config/colab-qwen/env; codex -p colab -c "model_providers.colab.base_url=\"$COLAB_QWEN_URL/v1\"" -c model_context_window=${QWEN_CTX:-49152} "$@"; }
+qcheck()  { source ~/.config/colab-qwen/env; curl -s -m 20 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1"; echo; }
+qurl()    {   # qurl https://<new>.trycloudflare.com   -> point every client at a new server URL
+  [ -n "${1:-}" ] || { source ~/.config/colab-qwen/env; echo "$COLAB_QWEN_URL"; return; }
+  local u="${1%/}"; u="${u%/v1}"; case "$u" in http*) ;; *) u="https://$u" ;; esac
+  local f=~/.config/colab-qwen/env
+  { grep -v '^export COLAB_QWEN_URL=' "$f"; echo "export COLAB_QWEN_URL='$u'"; } > "$f.tmp" && mv "$f.tmp" "$f" && chmod 600 "$f"
+  source "$f"; echo "COLAB_QWEN_URL=$COLAB_QWEN_URL"; qcheck
+}
 # --- end colab-inference ---
 RCEOF
-fi
 
-# 2) opencode
+# 3) opencode (reads URL + key from the environment: {env:COLAB_QWEN_URL}, {env:COLAB_QWEN_KEY})
 OC="$HOME/.config/opencode"; mkdir -p "$OC"
-for f in "$OC/opencode.jsonc" "$OC/opencode.json"; do
-  [ -f "$f" ] && cp "$f" "$f.bak.$(date +%s)" && echo "backed up $f"
-done
+backup "$OC/opencode.jsonc"; backup "$OC/opencode.json"
 rm -f "$OC/opencode.json"
-sub "$HERE/opencode.jsonc" | sed "s/\"context\": 49152/\"context\": $CTX/" > "$OC/opencode.jsonc"
+sed "s/\"context\": 49152/\"context\": $CTX/" "$HERE/opencode.jsonc" > "$OC/opencode.jsonc"
 
-# 3) Codex: add provider + "colab" profile once, leaving your default Codex setup alone
+# 4) Codex: add provider + "colab" profile once, leaving your default Codex setup alone.
+#    qcodex passes the current URL on every run; base_url here is only the fallback for `codex -p colab`.
 CX="$HOME/.codex/config.toml"; mkdir -p "$HOME/.codex"; touch "$CX"
 if grep -q '^\[model_providers.colab\]' "$CX"; then
-  cp "$CX" "$CX.bak.$(date +%s)"
-  sed -i '' -E "s#^base_url = \"https://[^\"]*/v1\" *\# colab-inference#base_url = \"$URL/v1\" \# colab-inference#" "$CX" 2>/dev/null || true
+  backup "$CX"
+  sed -E "s#^base_url = \"[^\"]*\"( *\# colab-inference)#base_url = \"$URL/v1\"\1#" "$CX" > "$CX.tmp" && cat "$CX.tmp" > "$CX"; rm -f "$CX.tmp"
 else
-  printf '\n' >> "$CX"; sub "$HERE/codex-config.toml" | grep -v '^#' | sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" >> "$CX"
+  printf '\n' >> "$CX"
+  grep -v '^#' "$HERE/codex-config.toml" | sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" >> "$CX"
 fi
 
 echo
-echo "Done. Open a new terminal (or: source $RC), then:"
+echo "Done. URL: $URL"
+echo "Open a new terminal (or: source $RC), then:"
 echo "  qcheck      # should list qwen3.8-27b once the notebook says READY"
 echo "  opencode    # model: colab/qwen3.8-27b"
 echo "  qclaude     # Claude Code on your Qwen server (normal 'claude' unchanged)"
 echo "  qcodex      # Codex on your Qwen server (normal 'codex' unchanged)"
+echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"

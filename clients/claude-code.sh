@@ -1,8 +1,9 @@
 # Claude Code -> your Colab/Kaggle Qwen server (Anthropic Messages API at /v1/messages).
-# Add to ~/.zshrc, or `source` it in a terminal before running `claude`.
-# Tip: wrap it in a function so your normal Claude Code login stays untouched:
-#   qclaude() { ( source ~/colab-inference/clients/claude-code.sh && claude "$@" ) }
-export ANTHROPIC_BASE_URL="https://YOUR-NGROK-DOMAIN.ngrok-free.app"
+# Reads COLAB_QWEN_URL and COLAB_QWEN_KEY from ~/.config/colab-qwen/env (written by setup-mac.sh;
+# change the URL with `qurl <new-url>`). Use it per-terminal so your normal Claude Code login is untouched:
+#   qclaude() { ( source ~/.config/colab-qwen/claude-code.sh && claude "$@" ) }
+[ -f ~/.config/colab-qwen/env ] && source ~/.config/colab-qwen/env
+export ANTHROPIC_BASE_URL="$COLAB_QWEN_URL"           # no /v1: Claude Code adds /v1/messages
 export ANTHROPIC_AUTH_TOKEN="$COLAB_QWEN_KEY"
 export ANTHROPIC_MODEL="qwen3.8-27b"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="qwen3.8-27b"

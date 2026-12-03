@@ -196,6 +196,31 @@ def install_model(p):
     return path
 
 
+SYS_RAISE = "{{- raise_exception('System message must be at the beginning.') }}"
+
+
+def chat_template(model):
+    """Qwen's template rejects a system message anywhere but first, and Claude Code sends several
+    (llama-server's /v1/messages turns each system block into one) -> 'Jinja Exception: System message
+    must be at the beginning'. Render the extra ones as ordinary system turns instead."""
+    out = ROOT / "chat_template.jinja"
+    try:
+        try:
+            from gguf import GGUFReader
+        except ImportError:
+            sh(f"{sys.executable} -m pip install -q gguf")
+            from gguf import GGUFReader
+        f = GGUFReader(str(model)).fields["tokenizer.chat_template"]
+        t = bytes(f.parts[f.data[0]]).decode()
+    except Exception as e:
+        print(f"!! could not read the chat template ({e}); using the built-in one", flush=True)
+        return None
+    if SYS_RAISE not in t:
+        return None
+    out.write_text(t.replace(SYS_RAISE, "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}"))
+    return out
+
+
 def install_tunnel_bin(kind):
     if kind == "ngrok" and not shutil.which("ngrok") and not (ROOT / "bin/ngrok").exists():
         fetch("https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz", ROOT / "bin/ngrok.tgz")
@@ -214,7 +239,7 @@ if not API_KEY:
     print("!! No QWEN_API_KEY secret - generated a temporary key (changes on every restart).")
 
 
-def server_cmd(server, model, ctx, mtp, ubatch):
+def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None):
     cmd = [str(server), "-m", str(model), "--alias", MODEL_ALIAS,
            "--host", "127.0.0.1", "--port", str(PORT), "--api-key", API_KEY,
            "-ngl", "all", "-fa", "on",
@@ -227,6 +252,8 @@ def server_cmd(server, model, ctx, mtp, ubatch):
            "--no-ui", "--no-mmproj"]                        # API only: no web chat page on the public URL
     if mtp:
         cmd += ["--spec-type", "draft-mtp"]
+    if tmpl:
+        cmd += ["--chat-template-file", str(tmpl)]
     return cmd
 
 
@@ -256,8 +283,18 @@ def start_tunnel():
         p = subprocess.Popen([ngrok, "http", f"127.0.0.1:{PORT}", "--url", f"https://{dom}",
                               "--authtoken", tok, "--log", "stdout"],
                              stdout=open(log_path, "ab"), stderr=subprocess.STDOUT)
-        time.sleep(4)
-        return p, f"https://{dom}"
+        for _ in range(15):
+            time.sleep(2)
+            if public_ok(f"https://{dom}"):
+                return p, f"https://{dom}"
+        p.kill(); p.wait()
+        tail = "".join(open(log_path, errors="replace").readlines()[-6:])
+        print(f"!! ngrok did not come up (another ngrok session running? wrong token/domain?):\n{tail}"
+              "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
+    else:
+        missing = [n for n, v in (("NGROK_AUTHTOKEN", tok), ("NGROK_DOMAIN", dom)) if not v]
+        print(f"!! {' and '.join(missing)} not found (secret missing, or its 'Notebook access' is off)"
+              " -> Cloudflare quick tunnel: its URL changes every run", flush=True)
     install_tunnel_bin("cloudflared")
     open(log_path, "w").close()
     p = subprocess.Popen([str(ROOT / "bin/cloudflared"), "tunnel", "--no-autoupdate",
@@ -288,6 +325,8 @@ def banner(url, a, p):
     print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
     print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
     print(f"  opencode.jsonc: set limit.context to {a['ctx']}")
+    if "trycloudflare.com" in url:
+        print(f"  Temporary URL. On your Mac run:  qurl {url}")
     print("=" * 72 + "\n", flush=True)
 
 
@@ -305,6 +344,7 @@ def main():
     t = threading.Thread(target=lambda: res.update(model=install_model(p))); t.start()
     server, ld = install_llama(cc); t.join()
     model = res["model"]
+    tmpl = chat_template(model)
 
     # Spare VRAM -> bigger prompt-processing batches (prefill dominates agentic coding).
     spare = p["budget"] - need(p["size"], p["ctx"])
@@ -318,7 +358,7 @@ def main():
 
     def start(a):
         print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}  (log: {log})", flush=True)
-        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"]), env=env,
+        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl), env=env,
                                 stdout=open(log, "ab"), stderr=subprocess.STDOUT)
 
     idx = 0
