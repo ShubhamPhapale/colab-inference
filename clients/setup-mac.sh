@@ -72,16 +72,18 @@ backup "$OC/opencode.jsonc"; backup "$OC/opencode.json"
 rm -f "$OC/opencode.json"
 sed "s/\"context\": 49152/\"context\": $CTX/" "$HERE/opencode.jsonc" > "$OC/opencode.jsonc"
 
-# 4) Codex: add provider + "colab" profile once, leaving your default Codex setup alone.
-#    qcodex passes the current URL on every run; base_url here is only the fallback for `codex -p colab`.
-CX="$HOME/.codex/config.toml"; mkdir -p "$HOME/.codex"; touch "$CX"
-if grep -q '^\[model_providers.colab\]' "$CX"; then
+# 4) Codex: a "colab" profile in its own file, ~/.codex/colab.config.toml, so your default Codex
+#    setup stays the default. qcodex passes the current URL on every run; base_url here is the fallback.
+#    Newer Codex refuses [profiles.colab] inside config.toml, so remove what older versions of this script added.
+mkdir -p "$HOME/.codex"
+CX="$HOME/.codex/config.toml"
+if [ -f "$CX" ] && grep -qE '^\[(model_providers|profiles)\.colab\]' "$CX"; then
   backup "$CX"
-  sed -E "s#^base_url = \"[^\"]*\"( *\# colab-inference)#base_url = \"$URL/v1\"\1#" "$CX" > "$CX.tmp" && cat "$CX.tmp" > "$CX"; rm -f "$CX.tmp"
-else
-  printf '\n' >> "$CX"
-  grep -v '^#' "$HERE/codex-config.toml" | sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" >> "$CX"
+  awk '/^\[(model_providers|profiles)\.colab\]/{skip=1;next} /^\[/{skip=0} !skip' "$CX" | cat -s > "$CX.tmp"
+  cat "$CX.tmp" > "$CX"; rm -f "$CX.tmp"
 fi
+backup "$HOME/.codex/colab.config.toml"
+sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" "$HERE/codex-colab.config.toml" > "$HOME/.codex/colab.config.toml"
 
 echo
 echo "Done. URL: $URL"

@@ -95,7 +95,7 @@ qurl <url>    # the notebook printed a different URL? point every client at it
 What it does:
 - Stores the key and URL in `~/.config/colab-qwen/env` (readable only by you) and sources it from `~/.zshrc`. Every client reads the URL from this one file.
 - Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
-- Adds a `colab` profile to Codex, so your default Codex model stays the default.
+- Adds a `colab` profile to Codex in its own file, `~/.codex/colab.config.toml`, so your default Codex model stays the default.
 - Adds the `qclaude`, `qcodex`, `qcheck` and `qurl` shortcuts.
 
 Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup-mac.sh`.
@@ -116,10 +116,10 @@ opencode
 echo 'qclaude() { ( source ~/colab-inference/clients/claude-code.sh && claude "$@" ) }' >> ~/.zshrc && source ~/.zshrc
 qclaude
 ```
-Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode.
+Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode. The script sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (default 49152, or `QWEN_CTX` if set) so Claude Code knows the real window. Without it, Claude Code assumes 1M tokens and never compacts. Set `QWEN_CTX` if your banner shows a different context.
 
 ### Codex
-Append `clients/codex-config.toml` to `~/.codex/config.toml` (it adds a `colab` profile), then run `codex -p colab -c model_context_window=49152`. It uses the Responses API.
+Copy `clients/codex-colab.config.toml` to `~/.codex/colab.config.toml` and set your domain in it. Then run `codex -p colab -c model_context_window=49152`. It uses the Responses API. Current Codex reads profiles from `<name>.config.toml`, and it refuses to start if `config.toml` still contains a `[profiles.colab]` table, so remove that table if an older setup added it.
 
 ### Anything else
 Any OpenAI- or Anthropic-compatible client works:
@@ -166,7 +166,7 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
 | `clients/opencode.jsonc` | opencode provider config |
 | `clients/claude-code.sh` | Claude Code environment variables |
-| `clients/codex-config.toml` | Codex provider and `colab` profile |
+| `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
 | `clients/setup-mac.sh` | One-shot Mac setup for all three clients |
 
 ## Troubleshooting
@@ -176,5 +176,6 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - **The banner shows a `trycloudflare.com` URL:** ngrok wasn't used, and the line above the banner says why. Run `qurl <that url>` on the Mac for this session, then fix the ngrok secrets for next time.
 - **A brand-new Cloudflare fallback URL doesn't resolve:** wait a minute for DNS to propagate.
 - **Claude Code: `Jinja Exception: System message must be at the beginning`:** Qwen's chat template only allows one system message, and Claude Code sends several. The server patches the template at startup (`--chat-template-file`). If you still see this, Run all again so the notebook pulls the latest script.
+- **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup-mac.sh`. It moves the profile into `~/.codex/colab.config.toml`.
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.

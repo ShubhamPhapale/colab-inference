@@ -10,5 +10,7 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL="qwen3.8-27b"
 export ANTHROPIC_DEFAULT_SONNET_MODEL="qwen3.8-27b"
 export ANTHROPIC_DEFAULT_HAIKU_MODEL="qwen3.8-27b"
 export CLAUDE_CODE_SUBAGENT_MODEL="qwen3.8-27b"
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${QWEN_CTX:-49152}"   # = context in the READY banner; Claude Code
+                                                       # would otherwise assume 1M and never auto-compact
 export API_TIMEOUT_MS=900000                      # long prompts take a while on a T4
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
