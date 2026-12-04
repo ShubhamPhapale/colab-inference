@@ -15,21 +15,25 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
   HF_TOKEN         optional
 Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=low
 """
-import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
+
+import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 T0 = time.time()
 
-# ----------------------------- config ---------------------------------------
+# ----------------------------- config --------------------------------------
 HF_REPO     = "bartowski/Qwen3.8-27B-GGUF"
 MODEL_ALIAS = "qwen3.8-27b"
 QUANT       = os.environ.get("QWEN_QUANT", "auto")        # auto | e.g. IQ3_XS, Q4_K_M, Q6_K
 CTX         = int(os.environ.get("QWEN_CTX", "0"))        # 0 = auto (largest sensible that fits)
-REASONING   = os.environ.get("QWEN_REASONING", "low")     # minimal|low|medium|high|xhigh|max
+REASONING   = os.environ.get("QWEN_REASONING", "low")     # low|medium|xhigh (GPU; see templates/)
 PORT        = 8091                                     # 8080 is taken by Colab itself
 LLAMA_TAG   = "b12966"
-# -----------------------------------------------------------------------------
+REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
+TEMPLATE    = "templates/qwen3.8-27b.jinja"                # chat template both servers use
 
+# ----------------------------- GPU memory model ----------------------------
 # Qwen3.8-27B architecture (config.json): 16 of 64 layers are full attention, 4 KV heads x 256 dim;
 # the other 48 are linear attention with a fixed-size recurrent state per sequence.
 KV_BYTES_PER_TOKEN = 16 * 2 * 4 * 256 * 34 / 32          # q8_0 K+V cache  ~= 34.8 KB/token
@@ -49,6 +53,20 @@ QUANT_LADDER = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "IQ3_M", "IQ3_XS",
 CTX_STEPS = [131072, 98304, 65536, 49152, 40960, 32768, 24576, 16384]
 MIN_GOOD_CTX = 32768        # agentic coding (opencode's prompt + tools ~10k) needs at least this
 
+# ----------------------------- TPU settings --------------------------------
+# llama.cpp has no TPU backend, so TPUs serve the full bf16 weights (~55 GB) with vllm-tpu,
+# 8-way tensor parallel. Recipe from github.com/ARahim3/kaggle-tpu-lab (MIT), without its MTP patch:
+# stock vllm-tpu 0.28.0 corrupts output with MTP on this model, so MTP stays off here.
+TPU_HF_REPO = "Qwen/Qwen3.8-27B"
+# The latest release first: 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention
+# models like this one (tpu-inference #3422). 0.28.0 re-reads the whole conversation every turn but
+# is the version the recipe tested, so it is the fallback.
+VLLM_TPU_FALLBACK = "0.28.0"
+TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
+TPU_SEQS    = 4
+
+
+# ----------------------------- platform, secrets, helpers ------------------
 # Kaggle first: its image is built on Colab's, so it also has /content and COLAB_RELEASE_TAG.
 PLATFORM = ("kaggle" if "KAGGLE_KERNEL_RUN_TYPE" in os.environ or "KAGGLE_URL_BASE" in os.environ
             or Path("/kaggle/working").is_dir() else
@@ -106,10 +124,44 @@ def pick_root():
 
 
 ROOT = pick_root()
-LOG_DIR = ROOT / "logs"; LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_DIR = ROOT / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+API_KEY = secret("QWEN_API_KEY")
+if not API_KEY:
+    API_KEY = "sk-" + secrets.token_urlsafe(24)
+    print("!! No QWEN_API_KEY secret - generated a temporary key (changes on every restart).")
 
 
-# ----------------------------- hardware plan ---------------------------------
+def chat_template():
+    """The repo's Qwen3.8 chat template (its header lists what differs from Qwen's): next to this
+    script in a clone, else fetched from the repo the same way the notebook fetches the script."""
+    here = Path(__file__).resolve().parent / TEMPLATE
+    if here.exists():
+        return here
+    out = ROOT / "chat_template.jinja"
+    try:
+        fetch(f"{REPO_RAW}/{TEMPLATE}", out)
+        return out
+    except subprocess.CalledProcessError:
+        print("!! could not fetch the chat template; using the model's own (Claude Code may fail with"
+              " 'System message must be at the beginning', and only low/medium/xhigh effort work)", flush=True)
+        return None
+
+
+def install_tunnel_bin(kind):
+    if kind == "ngrok" and not shutil.which("ngrok") and not (ROOT / "bin/ngrok").exists():
+        fetch("https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz", ROOT / "bin/ngrok.tgz")
+        with tarfile.open(ROOT / "bin/ngrok.tgz") as t:
+            t.extractall(ROOT / "bin", filter="data")
+    if kind == "cloudflared" and not (ROOT / "bin/cloudflared").exists():
+        fetch("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+              ROOT / "bin/cloudflared")
+        os.chmod(ROOT / "bin/cloudflared", 0o755)
+
+
+# ----------------------------- GPU: plan -----------------------------------
+
 def gpus():
     if not shutil.which("nvidia-smi"):
         sys.exit("!! No NVIDIA GPU or TPU found.\n"
@@ -161,7 +213,17 @@ def plan(g):
     return dict(quant=q, file=f"Qwen3.8-27B-{q}.gguf", size=sizes[q], ctx=ctx, budget=budget)
 
 
-# ----------------------------- install ---------------------------------------
+def tensor_split(g, mtp, ub):
+    """-ts weights for multi-GPU: each GPU's usable memory, minus the last GPU's extra load."""
+    if len(g) < 2:
+        return None
+    extra = LAST_GPU_EXTRA + (MTP_DRAFT_PER_1K_UB * ub / 1024 if mtp else 0)
+    w = [x["vram"] - GPU_OVERHEAD - (extra if i == len(g) - 1 else 0) for i, x in enumerate(g)]
+    return ",".join(f"{max(v, 1e9) / 1e9:.1f}" for v in w)
+
+
+# ----------------------------- GPU: install and launch ---------------------
+
 def install_llama(cc):
     """Official llama.cpp CUDA build. It ships PTX for sm_50..sm_90, so the NVIDIA driver
     JIT-compiles kernels for GPUs without native code (e.g. T4 sm_75) on first use: ~1-3 min
@@ -200,7 +262,8 @@ def install_llama(cc):
     print(f">> building llama.cpp from source for sm_{cc} (slow: ~1h on 2 vCPUs)")
     src = ROOT / "src"
     if not src.exists():
-        sh(["git", "clone", "-q", "--depth", "1", "--branch", LLAMA_TAG, "https://github.com/ggml-org/llama.cpp", str(src)])
+        sh(["git", "clone", "-q", "--depth", "1", "--branch", LLAMA_TAG,
+            "https://github.com/ggml-org/llama.cpp", str(src)])
     sh(["cmake", "-S", str(src), "-B", str(src / "build"), "-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cc}",
         "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DGGML_NATIVE=OFF",
         "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_BUILD_TYPE=Release"], stdout=subprocess.DEVNULL)
@@ -226,58 +289,6 @@ def install_model(p):
     return path
 
 
-SYS_RAISE = "{{- raise_exception('System message must be at the beginning.') }}"
-
-
-def chat_template(model):
-    """Qwen's template rejects a system message anywhere but first, and Claude Code sends several
-    (llama-server's /v1/messages turns each system block into one) -> 'Jinja Exception: System message
-    must be at the beginning'. Render the extra ones as ordinary system turns instead."""
-    out = ROOT / "chat_template.jinja"
-    try:
-        try:
-            from gguf import GGUFReader
-        except ImportError:
-            sh(f"{sys.executable} -m pip install -q gguf")
-            from gguf import GGUFReader
-        f = GGUFReader(str(model)).fields["tokenizer.chat_template"]
-        t = bytes(f.parts[f.data[0]]).decode()
-    except Exception as e:
-        print(f"!! could not read the chat template ({e}); using the built-in one", flush=True)
-        return None
-    if SYS_RAISE not in t:
-        return None
-    out.write_text(t.replace(SYS_RAISE, "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}"))
-    return out
-
-
-def install_tunnel_bin(kind):
-    if kind == "ngrok" and not shutil.which("ngrok") and not (ROOT / "bin/ngrok").exists():
-        fetch("https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz", ROOT / "bin/ngrok.tgz")
-        with tarfile.open(ROOT / "bin/ngrok.tgz") as t:
-            t.extractall(ROOT / "bin", filter="data")
-    if kind == "cloudflared" and not (ROOT / "bin/cloudflared").exists():
-        fetch("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-              ROOT / "bin/cloudflared")
-        os.chmod(ROOT / "bin/cloudflared", 0o755)
-
-
-# ----------------------------- server ----------------------------------------
-API_KEY = secret("QWEN_API_KEY")
-if not API_KEY:
-    API_KEY = "sk-" + secrets.token_urlsafe(24)
-    print("!! No QWEN_API_KEY secret - generated a temporary key (changes on every restart).")
-
-
-def tensor_split(g, mtp, ub):
-    """-ts weights for multi-GPU: each GPU's usable memory, minus the last GPU's extra load."""
-    if len(g) < 2:
-        return None
-    extra = LAST_GPU_EXTRA + (MTP_DRAFT_PER_1K_UB * ub / 1024 if mtp else 0)
-    w = [x["vram"] - GPU_OVERHEAD - (extra if i == len(g) - 1 else 0) for i, x in enumerate(g)]
-    return ",".join(f"{max(v, 1e9) / 1e9:.1f}" for v in w)
-
-
 def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
     cmd = [str(server), "-m", str(model), "--alias", MODEL_ALIAS,
            "--host", "127.0.0.1", "--port", str(PORT), "--api-key", API_KEY,
@@ -298,95 +309,7 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
     return cmd
 
 
-def wait_healthy(proc, timeout=900):
-    t0 = last = time.time()
-    while time.time() - t0 < timeout:
-        if proc.poll() is not None:
-            return False
-        if time.time() - last >= 300:
-            last = time.time()
-            print(f"   ... still starting ({int(last - t0) // 60} min)", flush=True)
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3) as r:
-                if r.status == 200:
-                    return True
-        except Exception:
-            pass
-        time.sleep(2)
-    return False
-
-
-# ----------------------------- tunnel ----------------------------------------
-def start_tunnel():
-    tok, dom = secret("NGROK_AUTHTOKEN"), secret("NGROK_DOMAIN")
-    log_path = LOG_DIR / "tunnel.log"
-    if tok and dom:
-        install_tunnel_bin("ngrok")
-        ngrok = shutil.which("ngrok") or str(ROOT / "bin/ngrok")
-        dom = dom.replace("https://", "").strip("/")
-        p = subprocess.Popen([ngrok, "http", f"127.0.0.1:{PORT}", "--url", f"https://{dom}",
-                              "--authtoken", tok, "--log", "stdout"],
-                             stdout=open(log_path, "ab"), stderr=subprocess.STDOUT)
-        for _ in range(15):
-            time.sleep(2)
-            if public_ok(f"https://{dom}"):
-                return p, f"https://{dom}"
-        p.kill(); p.wait()
-        tail = "".join(open(log_path, errors="replace").readlines()[-6:])
-        print(f"!! ngrok did not come up (another ngrok session running? wrong token/domain?):\n{tail}"
-              "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
-    else:
-        missing = [n for n, v in (("NGROK_AUTHTOKEN", tok), ("NGROK_DOMAIN", dom)) if not v]
-        print(f"!! {' and '.join(missing)} not found (" + ("Kaggle: Add-ons > Secrets, tick 'Attached' for each" if PLATFORM == "kaggle" else "secret missing, or its 'Notebook access' is off") + ")"
-              " -> Cloudflare quick tunnel: its URL changes every run", flush=True)
-    install_tunnel_bin("cloudflared")
-    open(log_path, "w").close()
-    p = subprocess.Popen([str(ROOT / "bin/cloudflared"), "tunnel", "--no-autoupdate",
-                          "--url", f"http://127.0.0.1:{PORT}"],
-                         stdout=open(log_path, "ab"), stderr=subprocess.STDOUT)
-    for _ in range(60):
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", log_path.read_text())
-        if m:
-            return p, m.group(0)
-        time.sleep(1)
-    return p, None
-
-
-def public_ok(url):
-    try:
-        req = urllib.request.Request(f"{url}/v1/models", headers={
-            "Authorization": f"Bearer {API_KEY}", "ngrok-skip-browser-warning": "1"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def banner(url, a, p):
-    print("\n" + "=" * 72)
-    print(f"  READY   base URL : {url}/v1")
-    print(f"          model    : {MODEL_ALIAS}  ({p['quant']})   context: {a['ctx']} tokens   MTP: {a['mtp']}")
-    if not getattr(banner, "shown", False):          # first READY only, not tunnel re-banners
-        banner.shown = True
-        print(f"          started in {int(time.time() - T0) // 60} min {int(time.time() - T0) % 60} s")
-    print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
-    print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
-    print("  Mac clients read the context size from the server (qctx); nothing to change.")
-    if "trycloudflare.com" in url:
-        print(f"  Temporary URL. On your Mac run:  qurl {url}")
-    print("=" * 72 + "\n", flush=True)
-
-
-# ----------------------------- TPU (vLLM) ------------------------------------
-# llama.cpp has no TPU backend, so TPUs serve the full bf16 weights (~55 GB) with vllm-tpu,
-# 8-way tensor parallel. Recipe from github.com/ARahim3/kaggle-tpu-lab (MIT), without its MTP patch:
-# stock vllm-tpu 0.28.0 corrupts output with MTP on this model, so MTP stays off here.
-TPU_HF_REPO = "Qwen/Qwen3.8-27B"
-# The latest release first: 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention
-# models like this one (tpu-inference #3422). 0.28.0 re-reads the whole conversation every turn but
-# is the version the recipe tested, so it is the fallback.
-VLLM_TPU_FALLBACK = "0.28.0"
-
+# ----------------------------- TPU -----------------------------------------
 
 def latest_vllm_tpu():
     try:
@@ -397,8 +320,6 @@ def latest_vllm_tpu():
     except Exception as e:
         print(f"!! could not look up the latest vllm-tpu ({e})", flush=True)
     return None
-TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
-TPU_SEQS    = 4
 
 
 def tpu_py(ver):
@@ -478,21 +399,6 @@ def install_tpu_weights(py):
     return dest
 
 
-def tpu_chat_template(model):
-    """Same system-message fix as the GPU path, and QWEN_REASONING as the default effort."""
-    f = Path(model, "chat_template.jinja")
-    t = f.read_text() if f.exists() else json.loads(Path(model, "tokenizer_config.json").read_text()).get("chat_template")
-    if not isinstance(t, str):
-        return None
-    new = (t.replace(SYS_RAISE, "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}")
-            .replace("reasoning_effort|default('xhigh')", f"reasoning_effort|default('{REASONING}')"))
-    if new == t:
-        return None
-    out = ROOT / "chat_template_tpu.jinja"
-    out.write_text(new)
-    return out
-
-
 def tpu_server_cmd(ver, model, ctx, tmpl):
     cmd = [str(tpu_py(ver)), "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
            "--served-model-name", MODEL_ALIAS, "--host", "127.0.0.1", "--port", str(PORT),
@@ -507,95 +413,68 @@ def tpu_server_cmd(ver, model, ctx, tmpl):
     return cmd
 
 
-def main_tpu():
-    print(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]", flush=True)
-    vers = list(dict.fromkeys(v for v in (latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
-    while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
-        vers.pop(0)
-    if not vers:
-        sys.exit("!! could not install any vllm-tpu version; see the output above.")
-    n, kind = tpu_devices(tpu_py(vers[0]))
-    print(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx", flush=True)
-    model = install_tpu_weights(tpu_py(vers[0]))
-    tmpl = tpu_chat_template(model)
-    env, log = tpu_env(), LOG_DIR / "vllm.log"
+# ----------------------------- supervisor ----------------------------------
 
-    def start(a):
-        if not install_vllm_tpu(a["ver"]):          # fallback version, installed on first use
-            return subprocess.Popen(["false"], start_new_session=True)   # failed start -> next attempt
-        print(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
-              f" log: {log})", flush=True)
-        return subprocess.Popen(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl), env=env,
-                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
-
-    ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
-    attempts = [dict(ver=v, ctx=c, mtp=False) for v in vers for c in ctxs]
-    serve(start, attempts, dict(quant="bf16"), log, timeout=5400)
+def wait_healthy(proc, timeout=900):
+    t0 = last = time.time()
+    while time.time() - t0 < timeout:
+        if proc.poll() is not None:
+            return False
+        if time.time() - last >= 300:
+            last = time.time()
+            print(f"   ... still starting ({int(last - t0) // 60} min)", flush=True)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
 
 
-# ----------------------------- main ------------------------------------------
-def main():
-    killed = False
-    for pat in ("llama-server", "ngrok http", "cloudflared tunnel",       # clean up a previous run
-                "vllm.entrypoints.openai.api_server", "VLLM::"):
-        killed |= subprocess.run(["pkill", "-f", pat]).returncode == 0
-    if killed:
-        time.sleep(5)                       # let the old server release the GPU/TPU
-    if not shutil.which("nvidia-smi") and has_tpu():
-        return main_tpu()
-    g = gpus()
-    p = plan(g)
-    cc = min(x["cc"] for x in g)
-    print(f">> {PLATFORM}: {len(g)}x {g[0]['name']} ({sum(x['vram'] for x in g)/1e9:.1f} GB, sm_{cc})"
-          f"  ->  {p['quant']} ({p['size']/1e9:.1f} GB) @ {p['ctx']} ctx  [workdir {ROOT}]", flush=True)
+SPEED = None                                      # measured by the first successful self-test
 
-    res = {}
-    t = threading.Thread(target=lambda: res.update(model=install_model(p))); t.start()
-    server, ld = install_llama(cc); t.join()
-    model = res["model"]
-    tmpl = chat_template(model)
 
-    # Spare VRAM -> bigger prompt-processing batches (prefill dominates agentic coding).
-    spare = p["budget"] - need(p["size"], p["ctx"])
-    # 1024 is already inside GPU_OVERHEAD. 2048 is faster but doubles the MTP draft buffer, which on
-    # multi-GPU all lands on the last GPU: try it first, the self-test drops to 1024 if it doesn't fit.
-    ubs = [2048, 1024] if spare > 1.5e9 else [1024]
-    attempts = [dict(ctx=p["ctx"], mtp=m, ub=u) for m in (True, False) for u in ubs]
-    attempts += [dict(ctx=c, mtp=True, ub=1024) for c in CTX_STEPS if c < p["ctx"]][:3]
-    for a in attempts:
-        a["ts"] = tensor_split(g, a["mtp"], a["ub"])
-
-    env = dict(os.environ, LD_LIBRARY_PATH=ld, CUDA_CACHE_MAXSIZE=str(4 << 30))  # keep all JIT'd kernels
-    log = LOG_DIR / "llama-server.log"
-
-    def start(a):
-        print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
-              + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {log})", flush=True)
-        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"]), env=env,
-                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
-
-    serve(start, attempts, p, log)
+def speed_text(data, secs):
+    t = data.get("timings") or {}                 # llama-server: prompt and generation speed separately
+    if t.get("predicted_per_second"):
+        s = f"prompt {t.get('prompt_per_second', 0):.0f} tok/s, generation {t['predicted_per_second']:.1f} tok/s"
+        if t.get("draft_n"):
+            s += f" (MTP accepted {t.get('draft_n_accepted', 0)} of {t['draft_n']} drafted tokens)"
+        return s
+    u = data.get("usage") or {}                   # vLLM: totals only
+    if u.get("completion_tokens"):
+        return (f"{u.get('prompt_tokens', 0)} prompt + {u['completion_tokens']} generated tokens in {secs:.1f} s"
+                " (first request, includes warm-up)")
+    return None
 
 
 def self_test(proc, timeout=600):
     """One real ~1.5k-token request before READY: some allocations (e.g. cuBLAS workspaces) only
-    happen on the first request, and a config that dies there should count as a failed load."""
-    body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 8, "messages": [
-        {"role": "user", "content": "lorem ipsum " * 700 + "\nReply with OK."}]}).encode()
+    happen on the first request, and a config that dies there should count as a failed load.
+    It also measures speed once, for the READY banner."""
+    global SPEED
+    body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 128, "messages": [
+        {"role": "user", "content": "lorem ipsum " * 700 + "\nSummarize the text above in a few lines."}]}).encode()
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={
         "Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
+    t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            ok = r.status == 200
+            data = json.load(r)
     except Exception as e:
         print(f"!! self-test request failed: {e}", flush=True)
-        ok = False
+        return False
+    SPEED = SPEED or speed_text(data, time.time() - t0)
     time.sleep(2)
-    return ok and proc.poll() is None
+    return proc.poll() is None
 
 
 def up(proc, timeout):
-    return wait_healthy(proc, timeout) and self_test(proc)
+    """True once the server answers /health and passes the self-test. proc is None when start()
+    could not launch anything (e.g. a vllm-tpu version failed to install)."""
+    return proc is not None and wait_healthy(proc, timeout) and self_test(proc)
 
 
 def log_excerpt(log, n=15):
@@ -612,6 +491,8 @@ def log_excerpt(log, n=15):
 
 def stop(proc):
     """Kill the server and everything it spawned (vLLM runs its engine in child processes)."""
+    if proc is None:
+        return
     try:
         os.killpg(proc.pid, 9)
     except (ProcessLookupError, PermissionError):
@@ -620,8 +501,77 @@ def stop(proc):
     time.sleep(3)
 
 
+def start_tunnel():
+    tok, dom = secret("NGROK_AUTHTOKEN"), secret("NGROK_DOMAIN")
+    log_path = LOG_DIR / "tunnel.log"
+    if tok and dom:
+        install_tunnel_bin("ngrok")
+        ngrok = shutil.which("ngrok") or str(ROOT / "bin/ngrok")
+        dom = dom.replace("https://", "").strip("/")
+        p = subprocess.Popen([ngrok, "http", f"127.0.0.1:{PORT}", "--url", f"https://{dom}",
+                              "--authtoken", tok, "--log", "stdout"],
+                             stdout=open(log_path, "ab"), stderr=subprocess.STDOUT)
+        for _ in range(15):
+            time.sleep(2)
+            if public_ok(f"https://{dom}"):
+                return p, f"https://{dom}"
+        p.kill(); p.wait()
+        tail = "".join(open(log_path, errors="replace").readlines()[-6:])
+        print(f"!! ngrok did not come up (another ngrok session running? wrong token/domain?):\n{tail}"
+              "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
+    else:
+        missing = [n for n, v in (("NGROK_AUTHTOKEN", tok), ("NGROK_DOMAIN", dom)) if not v]
+        where = ("Kaggle: Add-ons > Secrets, tick 'Attached' for each" if PLATFORM == "kaggle"
+                 else "secret missing, or its 'Notebook access' is off")
+        print(f"!! {' and '.join(missing)} not found ({where}) -> Cloudflare quick tunnel:"
+              " its URL changes every run", flush=True)
+    install_tunnel_bin("cloudflared")
+    open(log_path, "w").close()
+    p = subprocess.Popen([str(ROOT / "bin/cloudflared"), "tunnel", "--no-autoupdate",
+                          "--url", f"http://127.0.0.1:{PORT}"],
+                         stdout=open(log_path, "ab"), stderr=subprocess.STDOUT)
+    for _ in range(60):
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", log_path.read_text())
+        if m:
+            return p, m.group(0)
+        time.sleep(1)
+    return p, None
+
+
+def public_ok(url):
+    try:
+        req = urllib.request.Request(f"{url}/v1/models", headers={
+            "Authorization": f"Bearer {API_KEY}", "ngrok-skip-browser-warning": "1"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+BANNER_SHOWN = False
+
+
+def banner(url, a, p):
+    print("\n" + "=" * 72)
+    print(f"  READY   base URL : {url}/v1")
+    print(f"          model    : {MODEL_ALIAS}  ({p['quant']})   context: {a['ctx']} tokens   MTP: {a['mtp']}")
+    global BANNER_SHOWN
+    if not BANNER_SHOWN:                             # first READY only, not tunnel re-banners
+        BANNER_SHOWN = True
+        print(f"          started in {int(time.time() - T0) // 60} min {int(time.time() - T0) % 60} s")
+        if SPEED:
+            print(f"          speed    : {SPEED}")
+    print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
+    print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
+    print("  Mac clients read the context size from the server (qctx); nothing to change.")
+    if "trycloudflare.com" in url:
+        print(f"  Temporary URL. On your Mac run:  qurl {url}")
+    print("=" * 72 + "\n", flush=True)
+
+
 def serve(start, attempts, p, log, timeout=900):
-    """Start the first config that comes up healthy, open the tunnel, then supervise both forever."""
+    """Start the first config that comes up healthy, open the tunnel, then supervise both forever.
+    start(attempt) launches the server for one config and returns its Popen, or None if it can't."""
     idx = 0
     while idx < len(attempts):
         srv = start(attempts[idx])
@@ -662,6 +612,82 @@ def serve(start, attempts, p, log, timeout=900):
                 url = new_url
                 banner(url, attempts[idx], p)
             misses = 0
+
+
+# ----------------------------- entry points --------------------------------
+
+def main_gpu():
+    g = gpus()
+    p = plan(g)
+    cc = min(x["cc"] for x in g)
+    print(f">> {PLATFORM}: {len(g)}x {g[0]['name']} ({sum(x['vram'] for x in g)/1e9:.1f} GB, sm_{cc})"
+          f"  ->  {p['quant']} ({p['size']/1e9:.1f} GB) @ {p['ctx']} ctx  [workdir {ROOT}]", flush=True)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:             # download the model while installing llama.cpp
+        model_job = pool.submit(install_model, p)
+        server, ld = install_llama(cc)
+        model = model_job.result()
+    tmpl = chat_template()
+
+    # Spare VRAM -> bigger prompt-processing batches (prefill dominates agentic coding).
+    spare = p["budget"] - need(p["size"], p["ctx"])
+    # 1024 is already inside GPU_OVERHEAD. 2048 is faster but doubles the MTP draft buffer, which on
+    # multi-GPU all lands on the last GPU: try it first, the self-test drops to 1024 if it doesn't fit.
+    ubs = [2048, 1024] if spare > 1.5e9 else [1024]
+    attempts = [dict(ctx=p["ctx"], mtp=m, ub=u) for m in (True, False) for u in ubs]
+    attempts += [dict(ctx=c, mtp=True, ub=1024) for c in CTX_STEPS if c < p["ctx"]][:3]
+    for a in attempts:
+        a["ts"] = tensor_split(g, a["mtp"], a["ub"])
+
+    env = dict(os.environ, LD_LIBRARY_PATH=ld, CUDA_CACHE_MAXSIZE=str(4 << 30))  # keep all JIT'd kernels
+    log = LOG_DIR / "llama-server.log"
+
+    def start(a):
+        print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
+              + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {log})", flush=True)
+        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"]), env=env,
+                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+
+    serve(start, attempts, p, log)
+
+
+def main_tpu():
+    print(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]", flush=True)
+    vers = list(dict.fromkeys(v for v in (latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
+    while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
+        vers.pop(0)
+    if not vers:
+        sys.exit("!! could not install any vllm-tpu version; see the output above.")
+    n, kind = tpu_devices(tpu_py(vers[0]))
+    print(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx", flush=True)
+    model = install_tpu_weights(tpu_py(vers[0]))
+    tmpl = chat_template()
+    env, log = tpu_env(), LOG_DIR / "vllm.log"
+
+    def start(a):
+        if not install_vllm_tpu(a["ver"]):          # fallback version, installed on first use
+            return None
+        print(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
+              f" log: {log})", flush=True)
+        return subprocess.Popen(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl), env=env,
+                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+
+    ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
+    attempts = [dict(ver=v, ctx=c, mtp=False) for v in vers for c in ctxs]
+    serve(start, attempts, dict(quant="bf16"), log, timeout=5400)
+
+
+def main():
+    killed = False
+    for pat in ("llama-server", "ngrok http", "cloudflared tunnel",       # clean up a previous run
+                "vllm.entrypoints.openai.api_server", "VLLM::"):
+        killed |= subprocess.run(["pkill", "-f", pat]).returncode == 0
+    if killed:
+        time.sleep(5)                       # let the old server release the GPU/TPU
+    if not shutil.which("nvidia-smi") and has_tpu():
+        main_tpu()
+    else:
+        main_gpu()
 
 
 if __name__ == "__main__":

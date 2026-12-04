@@ -18,7 +18,7 @@ Mac: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your
 - **[bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF)**, with the quant chosen automatically for your GPU (below).
 - **MTP speculative decoding**: the model's built-in draft head roughly **doubles generation speed**.
 - **ngrok free static domain**: the same HTTPS URL forever. If the ngrok secrets are missing or ngrok won't connect, the notebook says why and falls back to a Cloudflare quick tunnel. That URL changes every restart; `qurl <url>` on the Mac switches every client to it.
-- **Supervisor**: the notebook cell stays running and restarts the server or the tunnel if either dies. Before READY it sends one real request, so a setting that only fails on first use counts as a failed start. If the server crashes twice within 15 min, it moves on to the next setting (MTP off, then a smaller context), and it prints the log lines that explain the crash.
+- **Supervisor**: the notebook cell stays running and restarts the server or the tunnel if either dies. Before READY it sends one real request, so a setting that only fails on first use counts as a failed start. If the server crashes twice within 15 min, it moves on to the next setting (MTP off, then a smaller context), and it prints the log lines that explain the crash. The same request measures speed once: the READY banner shows prompt and generation tok/s.
 
 ### Adapts to the hardware it lands on
 The script reads the GPUs, then picks the best quant and context that fit. It uses the model's real memory math (16 of 64 layers are full attention, about 35 KB of KV cache per token), calibrated on a T4.
@@ -56,8 +56,11 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 - Two server slots sharing one KV pool, so side requests (titles, summaries) **don't evict the main session's prompt cache**. Verified: a follow-up turn reused 24,933 of 24,961 tokens after a side request.
 - 8-bit KV cache plus flash attention: twice the context per GB. A host-RAM prompt cache adds more headroom.
 - Prompt batch size 2048 when it fits, else 1024, for faster prompt processing. With several GPUs, the last one gets fewer layers, because it also holds the output layer and MTP's working memory.
-- Reasoning effort `low` by default, because thinking tokens are expensive on a T4. Raise it with `QWEN_REASONING`.
+- Reasoning effort `low` by default, because thinking tokens are expensive on a T4. See [Thinking level](#thinking-level).
 - Qwen's recommended sampling: temp 0.6, top_p 0.95, top_k 20.
+
+### Thinking level
+Qwen3.8 has three levels: `low` (default here), `medium`, `xhigh`. Both servers use [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja): Qwen's template, which also accepts other clients' names (`high`/`max` → `xhigh`, `minimal`/`none` → `low`) and extra system messages, so Claude Code and Codex work. Set it per request with `reasoning_effort`, or change the GPU default with `QWEN_REASONING`.
 
 ## One-time setup (about 5 min)
 
@@ -112,7 +115,7 @@ The `READY` banner in the notebook prints the URL and the context size. The conf
 mkdir -p ~/.config/opencode && cp ~/colab-inference/clients/opencode.jsonc ~/.config/opencode/opencode.jsonc
 opencode
 ```
-Thinking level: **Ctrl+T** cycles the `low` / `medium` / `high` variants in the TUI (`opencode run --variant high "..."` on the command line). With no variant picked, the server default applies (`QWEN_REASONING`, `low`). Each variant is sent as `reasoning_effort`, which the server applies per request.
+Thinking level: **Ctrl+T** cycles the `low` / `medium` / `xhigh` variants in the TUI (`opencode run --variant xhigh "..."` on the command line). With no variant picked, the server default applies (`low`). Each variant is sent as `reasoning_effort`.
 
 ### Claude Code
 `clients/claude-code.sh` points Claude Code at the server through its Anthropic-compatible API. Use it per-terminal, so your normal Claude login is untouched:
@@ -124,6 +127,7 @@ Claude Code's own system prompt and tools take a big chunk of the 48k context, s
 
 ### Codex
 Copy `clients/codex-colab.config.toml` to `~/.codex/colab.config.toml` and set your domain in it. Then run `codex -p colab -c model_context_window=49152`. It uses the Responses API. Current Codex reads profiles from `<name>.config.toml`, and it refuses to start if `config.toml` still contains a `[profiles.colab]` table, so remove that table if an older setup added it.
+Thinking level: the profile sets `low`; pick another per launch with `qcodex -c model_reasoning_effort=xhigh` (or `medium`). Codex's `/model` menu only lists its own models, so it can't switch Qwen's level there.
 
 ### Anything else
 Any OpenAI- or Anthropic-compatible client works:
@@ -168,6 +172,8 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 |---|---|
 | `Qwen3.8-27B-Colab-Server.ipynb` | Open → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
+| `templates/qwen3.8-27b.jinja` | Chat template both servers use: Qwen's, with the changes listed in its header |
+| `tests/` | pytest suite for the template and the script's pure functions |
 | `clients/opencode.jsonc` | opencode provider config |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
@@ -181,8 +187,16 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - **ngrok `ERR_NGROK_...`:** check `NGROK_AUTHTOKEN` / `NGROK_DOMAIN`. Only one ngrok session per free account, so close other ngrok sessions.
 - **The banner shows a `trycloudflare.com` URL:** ngrok wasn't used, and the line above the banner says why. Run `qurl <that url>` on the Mac for this session, then fix the ngrok secrets for next time.
 - **A brand-new Cloudflare fallback URL doesn't resolve:** wait a minute for DNS to propagate.
-- **Claude Code: `Jinja Exception: System message must be at the beginning`:** Qwen's chat template only allows one system message, and Claude Code sends several. The server patches the template at startup (`--chat-template-file`). If you still see this, Run all again so the notebook pulls the latest script.
+- **Claude Code: `Jinja Exception: System message must be at the beginning`**, or **`reasoning_effort "high" is not supported`:** the server is using the model's own template instead of [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja). The script fetches it from this repo and prints a warning if that fails. Run all again.
 - **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup-mac.sh`. It moves the profile into `~/.codex/colab.config.toml`.
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
 - **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.
+
+## Development
+`pip install pytest jinja2 && pytest`: tests for the chat template and the script's pure functions.
+
+## Credits
+- [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) by the Qwen team (Apache-2.0). `templates/qwen3.8-27b.jinja` is derived from its chat template.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and [bartowski's GGUF quants](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF).
+- [vllm-tpu / tpu-inference](https://github.com/vllm-project/tpu-inference); the TPU setup follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab) (MIT).
