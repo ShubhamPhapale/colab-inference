@@ -121,6 +121,7 @@ def sh(cmd, **kw):
 
 def fetch(url, dest):
     tmp = Path(str(dest) + ".part")
+    tmp.parent.mkdir(parents=True, exist_ok=True)      # e.g. bin/, which only the GPU path made
     sh(["curl", "-fL", "--retry", "5", "-sS", "-o", str(tmp), url])
     tmp.rename(dest)
 
@@ -522,7 +523,12 @@ def start_tailnet(name):
     key = secret("TAILSCALE_AUTHKEY")
     if not key:
         return None, None
-    d, sock, ts_log = install_tailscale(), ROOT / "tailscaled.sock", LOG_DIR / "tailscale.log"
+    try:
+        d = install_tailscale()
+    except Exception as e:                           # the server is already up: don't lose it over this
+        log(f"!! could not install Tailscale ({e}); public URL only.")
+        return None, None
+    sock, ts_log = ROOT / "tailscaled.sock", LOG_DIR / "tailscale.log"
     keyfile = ROOT / "tailscale.key"                 # passed as file: so it never shows in `ps`
     keyfile.write_text(key); keyfile.chmod(0o600)
     log(f">> tailscaled  (log: {ts_log})")

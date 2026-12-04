@@ -134,3 +134,22 @@ def test_rotate_keeps_the_writer_going_and_drops_the_oldest(tmp_path):
     assert (tmp_path / "a.log.1").read_text().startswith("round 3")
     assert (tmp_path / "a.log.2").read_text().startswith("round 2")
     assert not (tmp_path / "a.log.3").exists()
+
+
+def test_fetch_creates_the_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "LOG_DIR", tmp_path)          # sh() logs the command
+    src = tmp_path / "src.txt"
+    src.write_text("data")
+    dest = tmp_path / "bin" / "tool.tgz"                     # bin/ doesn't exist yet
+    server.fetch(src.as_uri(), dest)
+    assert dest.read_text() == "data"
+
+
+def test_a_failed_tailscale_install_leaves_the_server_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(server, "secret", lambda name: "tskey-test")
+    def broken():
+        raise server.subprocess.CalledProcessError(23, ["curl"])
+    monkeypatch.setattr(server, "install_tailscale", broken)
+    assert server.start_tailnet("qwen-test") == (None, None)
+    assert "could not install Tailscale" in (tmp_path / "supervisor.log").read_text()
