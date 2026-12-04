@@ -18,6 +18,8 @@ Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REAS
 import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
 from pathlib import Path
 
+T0 = time.time()
+
 # ----------------------------- config ---------------------------------------
 HF_REPO     = "bartowski/Qwen3.8-27B-GGUF"
 MODEL_ALIAS = "qwen3.8-27b"
@@ -203,7 +205,24 @@ def install_llama(cc):
     return server, ld
 
 
+def attached_ggufs():
+    """GGUFs in attached Kaggle datasets/models -> {quant: path}. Lets a dataset stand in for the download."""
+    found = {}
+    for f in sorted(glob.glob("/kaggle/input/**/Qwen3.8-27B-*.gguf", recursive=True)):
+        m = re.fullmatch(r"Qwen3\.8-27B-(.+)\.gguf", Path(f).name)
+        if m:
+            found.setdefault(m.group(1), Path(f))
+    return found
+
+
 def install_model(p):
+    attached = attached_ggufs()
+    if p["quant"] in attached:
+        print(f">> using the attached {attached[p['quant']]} (no download)", flush=True)
+        return attached[p["quant"]]
+    if attached:
+        print(f">> attached: {', '.join(attached)}, but this GPU picks {p['quant']} -> downloading it"
+              f" (attach {p['file']} to skip this, or set QWEN_QUANT)", flush=True)
     path = ROOT / "models" / p["file"]
     if path.exists():
         return path
@@ -348,6 +367,9 @@ def banner(url, a, p):
     print("\n" + "=" * 72)
     print(f"  READY   base URL : {url}/v1")
     print(f"          model    : {MODEL_ALIAS}  ({p['quant']})   context: {a['ctx']} tokens   MTP: {a['mtp']}")
+    if not getattr(banner, "shown", False):          # first READY only, not tunnel re-banners
+        banner.shown = True
+        print(f"          started in {int(time.time() - T0) // 60} min {int(time.time() - T0) % 60} s")
     print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
     print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
     print("  Mac clients read the context size from the server (qctx); nothing to change.")
