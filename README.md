@@ -1,17 +1,17 @@
 # colab-inference
 
-Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your computer (macOS, Linux or Windows) with **opencode**, **Claude Code** or **Codex**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on your computer.
+Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your computer (macOS, Linux or Windows) with **opencode**, **Claude Code**, **Codex** or **pi**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on your computer.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShubhamPhapale/colab-inference/blob/main/Qwen3.8-27B-Colab-Server.ipynb)
 
 ## How it works
 
 ```
-Your computer: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.app ──▶ notebook GPU: llama-server
+Your computer: opencode / Claude Code / Codex / pi ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.app ──▶ notebook GPU: llama-server
 ```
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`**: the best engine for a T4. vLLM and SGLang can't fit a 27B model in 15 GB, and ExLlama needs newer GPUs. It serves three APIs at once:
-  - `/v1/chat/completions`: OpenAI Chat, for opencode
+  - `/v1/chat/completions`: OpenAI Chat, for opencode and pi
   - `/v1/messages`: Anthropic, for Claude Code
   - `/v1/responses`: OpenAI Responses, for Codex
 - **Official prebuilt llama.cpp binary.** On a T4 the NVIDIA driver compiles its kernels on first start (about 1–3 min); nothing else to build.
@@ -111,7 +111,7 @@ powershell -ExecutionPolicy Bypass -File $HOME\colab-inference\clients\setup.ps1
 Then open a new terminal:
 ```bash
 qcheck        # lists the servers that answer, once the notebook says READY
-qopencode     # opencode on your server (plain `opencode` also works with one server)
+qopencode     # opencode on your server (plain `opencode` unchanged)
 qclaude       # Claude Code on your server (plain `claude` unchanged)
 qcodex        # Codex on your server (plain `codex` unchanged)
 qpi           # pi on your server (plain `pi` unchanged)
@@ -119,13 +119,13 @@ qurl <url>    # the notebook printed a different URL? point every client at it
 ```
 What it does:
 - Stores the key and URL in one place that every client reads: `~/.config/colab-qwen/env` (readable only by you, loaded from `~/.zshrc` or `~/.bashrc`), or on Windows your user environment variables `COLAB_QWEN_URL` and `COLAB_QWEN_KEY`.
-- Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
+- Leaves your own client configs alone: each shortcut passes the Qwen settings for its own launch only (opencode through `OPENCODE_CONFIG`, Claude Code through environment variables, Codex through a separate profile, pi through its `--model` flag).
 - Adds a `colab` profile to Codex in its own file, `~/.codex/colab.config.toml`, so your default Codex model stays the default.
 - Adds a `colab` provider to pi's `~/.pi/agent/models.json`, keeping your other providers.
 - Adds the `qopencode`, `qclaude`, `qcodex`, `qpi`, `qcheck`, `qservers`, `qurl` and `qctx` shortcuts (on Windows, to your PowerShell profile). Each launch asks the server for its context size, so moving to a bigger GPU needs no changes on your computer.
 - Windows: if PowerShell blocks profile scripts, the script prints the one command that allows them.
 
-Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup.sh` (Windows: set `$env:QWEN_URL` and `$env:QWEN_KEY` first).
+Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs; a file of yours (shell profile, Codex or pi config) is backed up only when the setup actually changes it. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup.sh` (Windows: set `$env:QWEN_URL` and `$env:QWEN_KEY` first).
 
 Manual setup for each client:
 
@@ -133,9 +133,9 @@ The `READY` banner in the notebook prints the URL and the context size. The conf
 
 ### opencode
 ```bash
-mkdir -p ~/.config/opencode && cp ~/colab-inference/clients/opencode.jsonc ~/.config/opencode/opencode.jsonc
-opencode
+OPENCODE_CONFIG=~/colab-inference/clients/opencode.jsonc QWEN_CTX=49152 opencode
 ```
+opencode merges this file into your own config for that launch, and fills in the URL, key and context size from the environment.
 Thinking level: **Ctrl+T** cycles the `low` / `medium` / `xhigh` variants in the TUI (`opencode run --variant xhigh "..."` on the command line). With no variant picked, the server default applies (`medium`). Each variant is sent as `reasoning_effort`.
 
 ### Claude Code
@@ -220,7 +220,7 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 | `templates/qwen3.8-27b.jinja` | Chat template both servers use: Qwen's, with the changes listed in its header |
 | `tests/` | pytest suite for the template and the script's pure functions |
 | `LICENSE` | MIT |
-| `clients/opencode.jsonc` | opencode provider config |
+| `clients/opencode.jsonc` | opencode provider config, passed per launch as `OPENCODE_CONFIG` |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
 | `clients/pi.models.json` | pi `colab` provider (model, thinking levels) |
@@ -238,8 +238,8 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 - **A brand-new Cloudflare fallback URL doesn't resolve:** wait a minute for DNS to propagate.
 - **Claude Code: `Jinja Exception: System message must be at the beginning`**, or **`reasoning_effort "high" is not supported`:** the server is using the model's own template instead of [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja). The script fetches it from this repo and prints a warning if that fails. Run all again.
 - **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup.sh`. It moves the profile into `~/.codex/colab.config.toml`.
-- **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
-- **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
+- **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Check that `COLAB_QWEN_URL`, `COLAB_QWEN_KEY` and `QWEN_CTX` are set in the shell that runs it (`qopencode` sets them).
+- **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window` (and compacts at 80% of it), `qopencode` sets `QWEN_CTX` for opencode's `limit.context`, and `qpi` writes it into pi's model entry.
 - **Several servers: `qcheck` lists only `public`:** Tailscale isn't running or logged in on your computer, the notebook has no `TAILSCALE_AUTHKEY` secret (the banner then has no `tailnet` line), or the key expired. The notebook prints why it couldn't join; its log is `logs/tailscale.log`.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.
 

@@ -2,15 +2,16 @@
 # One-shot macOS/Linux setup for the Colab/Kaggle Qwen3.8-27B server (Windows: setup.ps1).
 #   bash ~/colab-inference/clients/setup.sh
 #   QWEN_URL=your-name.ngrok-free.app QWEN_KEY=... bash setup.sh     (non-interactive)
-# Sets up opencode, Claude Code (qclaude), Codex (qcodex) and pi (qpi). Safe to re-run: press Enter to keep
-# the current URL/key; shortcuts and configs are refreshed, replaced configs are backed up.
+# Adds the shortcuts qopencode, qclaude, qcodex and qpi. Your own client configs stay as they are: each
+# shortcut passes the Qwen settings for its own launch only. Safe to re-run: press Enter to keep the
+# current URL/key; files are backed up only when the setup changes them.
 #
-# The server URL lives in ONE place, ~/.config/colab-qwen/env, and every client reads it from there.
+# The server URL and key live in ONE place, ~/.config/colab-qwen/env, which every shortcut reads.
 # If the notebook falls back to a Cloudflare quick tunnel (new URL each run), just run:  qurl <new-url>
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CFG="$HOME/.config/colab-qwen"; mkdir -p "$CFG"; chmod 700 "$CFG"
-CTX="${CTX:-49152}"   # context from the READY banner
+CTX="${CTX:-49152}"   # context from the READY banner; used only when no server answers
 
 # current values, so a re-run can keep them
 OLD_URL=""; OLD_KEY=""
@@ -34,23 +35,19 @@ case "$URL" in http://*|https://*) ;; *) URL="https://$URL" ;; esac
 
 backup() { [ -f "$1" ] && cp "$1" "$1.bak.$(date +%s)" && echo "backed up $1" || true; }
 
-# 1) key + URL in a private env file (the single source of truth)
+# 1) key + URL in a private env file, and the client configs the shortcuts pass to each launch
 ( umask 077; cat > "$CFG/env" <<ENV
 export COLAB_QWEN_KEY='$KEY'
 export COLAB_QWEN_URL='$URL'
 ENV
 )
-cp "$HERE/claude-code.sh" "$HERE/pi.models.json" "$HERE/pi-models.mjs" "$CFG/"
+for f in claude-code.sh opencode.jsonc pi.models.json pi-models.mjs; do cp "$HERE/$f" "$CFG/$f"; done
 
-# 2) shell shortcuts: replace any previous colab-inference block, so re-runs pick up fixes
+# 2) shell shortcuts, in a marked block that a re-run replaces (the file is touched only if the block changed)
 RC="$HOME/.zshrc"; [ "$(basename "${SHELL:-}")" = bash ] && RC="$HOME/.bashrc"
 touch "$RC"
-if grep -q '^# --- colab-inference' "$RC"; then
-  backup "$RC"
-  awk '/^# --- colab-inference/{skip=1} !skip{print} /^# --- end colab-inference ---/{skip=0}' "$RC" > "$RC.tmp"
-  cat "$RC.tmp" > "$RC"; rm -f "$RC.tmp"
-fi
-cat >> "$RC" <<'RCEOF'
+{ awk '/^# --- colab-inference/{skip=1} !skip{print} /^# --- end colab-inference ---/{skip=0}' "$RC"
+  cat <<'RCEOF'
 # --- colab-inference (Qwen3.8-27B on Colab/Kaggle) ---
 [ -f ~/.config/colab-qwen/env ] && source ~/.config/colab-qwen/env
 _qwen_tailscale() {   # Tailscale CLI, also inside the macOS app
@@ -69,14 +66,11 @@ qservers() {  # servers that answer, best (largest context) first: "<context> <u
         done; wait; } | sort -k1,1nr -k2,2n | cut -d' ' -f1,3,4
 }
 _qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> QWEN_PICK_URL, QWEN_PICK_CTX
-  local line oc=~/.config/opencode/opencode.jsonc
+  local line
   line=$(qservers | grep -F -- "${QWEN_SERVER:-}" | head -1)
   if [ -n "$line" ]; then
     QWEN_PICK_CTX=${line%% *}; line=${line#* }; QWEN_PICK_URL=${line%% *}
     echo "qwen: ${line#* } ($QWEN_PICK_URL), context $QWEN_PICK_CTX" >&2
-    if [ -f "$oc" ]; then   # opencode reads its context limit from its config
-      sed -E "s/(\"context\": )[0-9]+/\1$QWEN_PICK_CTX/" "$oc" > "$oc.tmp" && cat "$oc.tmp" > "$oc"; rm -f "$oc.tmp"
-    fi
   else
     QWEN_PICK_URL=$COLAB_QWEN_URL; QWEN_PICK_CTX=${QWEN_CTX:-49152}
     echo "qwen: no server answered${QWEN_SERVER:+ matching '$QWEN_SERVER'}; trying $QWEN_PICK_URL" >&2
@@ -87,14 +81,13 @@ qclaude()   { _qwen_pick; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/col
                 export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ) }
 qcodex()    { _qwen_pick; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX \
                 -c model_auto_compact_token_limit=$((QWEN_PICK_CTX * 8 / 10)) "$@"; }   # compact at 80% of this server: Codex's defaults are set for its own models
-qopencode() { _qwen_pick; COLAB_QWEN_URL=$QWEN_PICK_URL opencode "$@"; }
+qopencode() { _qwen_pick; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; }
 qpi()       { _qwen_pick; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
                 "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; }
 qcheck()    {
   local list; list=$(qservers)
   [ -n "$list" ] || { echo "no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)"; return 1; }
   echo "servers, best first:"; echo "$list" | awk '{printf "  %-24s context %-7s %s\n", $3, $1, $2}'
-  _qwen_pick 2>/dev/null; echo "(opencode limit synced to $QWEN_PICK_CTX)"
 }
 qurl()      {  # qurl https://<new>.trycloudflare.com   -> point the public URL at a new server URL
   [ -n "${1:-}" ] || { source ~/.config/colab-qwen/env; echo "$COLAB_QWEN_URL"; return; }
@@ -105,12 +98,17 @@ qurl()      {  # qurl https://<new>.trycloudflare.com   -> point the public URL 
 }
 # --- end colab-inference ---
 RCEOF
+} > "$RC.tmp"
+if cmp -s "$RC" "$RC.tmp"; then rm -f "$RC.tmp"; else backup "$RC"; cat "$RC.tmp" > "$RC"; rm -f "$RC.tmp"; fi
 
-# 3) opencode (reads URL + key from the environment: {env:COLAB_QWEN_URL}, {env:COLAB_QWEN_KEY})
-OC="$HOME/.config/opencode"; mkdir -p "$OC"
-backup "$OC/opencode.jsonc"; backup "$OC/opencode.json"
-rm -f "$OC/opencode.json"
-sed "s/\"context\": 49152/\"context\": $CTX/" "$HERE/opencode.jsonc" > "$OC/opencode.jsonc"
+# 3) opencode: nothing to install, qopencode passes $CFG/opencode.jsonc as OPENCODE_CONFIG.
+#    Earlier versions of this setup replaced ~/.config/opencode/opencode.jsonc; move that copy aside.
+OCG="$HOME/.config/opencode/opencode.jsonc"
+if [ -f "$OCG" ] && grep -qE '^// (opencode config, written by clients/setup|Mac: (save as )?~/.config/opencode)' "$OCG"; then
+  mv "$OCG" "$OCG.bak.$(date +%s)"
+  echo "moved aside the opencode config an earlier version of this setup wrote ($OCG.bak.*);"
+  echo "  plain opencode now uses your own settings. Had a config of your own before? Restore it from the oldest $OCG.bak.*"
+fi
 
 # 4) Codex: a "colab" profile in its own file, ~/.codex/colab.config.toml, so your default Codex
 #    setup stays the default. qcodex passes the current URL on every run; base_url here is the fallback.
@@ -122,13 +120,13 @@ if [ -f "$CX" ] && grep -qE '^\[(model_providers|profiles)\.colab\]' "$CX"; then
   awk '/^\[(model_providers|profiles)\.colab\]/{skip=1;next} /^\[/{skip=0} !skip' "$CX" | cat -s > "$CX.tmp"
   cat "$CX.tmp" > "$CX"; rm -f "$CX.tmp"
 fi
-backup "$HOME/.codex/colab.config.toml"
 sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" "$HERE/codex-colab.config.toml" > "$HOME/.codex/colab.config.toml"
 
-# 5) pi: a "colab" provider in ~/.pi/agent/models.json (your other providers are kept).
-#    qpi rewrites it with the server it picks on every launch; this is the fallback for plain pi.
+# 5) pi: a "colab" provider in ~/.pi/agent/models.json; your other providers are kept.
+#    qpi rewrites it with the server it picks on every launch.
+PIM="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
 if command -v node >/dev/null 2>&1; then
-  backup "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
+  if [ -f "$PIM" ] && ! grep -q '"colab"' "$PIM"; then backup "$PIM"; fi   # first time only
   node "$HERE/pi-models.mjs" "$HERE/pi.models.json" "$URL" "$CTX"
 else
   echo "pi: Node.js not found, skipped (install pi, then re-run this script)"
@@ -138,9 +136,9 @@ echo
 echo "Done. URL: $URL"
 echo "Open a new terminal (or: source $RC), then:"
 echo "  qcheck      # lists the servers that answer, once a notebook says READY"
-echo "  qopencode   # opencode on the best server (plain 'opencode' uses your ngrok URL)"
-echo "  qclaude     # Claude Code on the best server (normal 'claude' unchanged)"
-echo "  qcodex      # Codex on the best server (normal 'codex' unchanged)"
-echo "  qpi         # pi on the best server (normal 'pi' unchanged)"
+echo "  qopencode   # opencode on the best server (plain 'opencode' unchanged)"
+echo "  qclaude     # Claude Code on the best server (plain 'claude' unchanged)"
+echo "  qcodex      # Codex on the best server (plain 'codex' unchanged)"
+echo "  qpi         # pi on the best server (plain 'pi' unchanged)"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
 echo "  Each launch picks the best server that answers (largest context); QWEN_SERVER=tpu qclaude picks one."

@@ -1,7 +1,9 @@
-// opencode config, written by clients/setup.sh (macOS/Linux) or setup.ps1 (Windows) to
-// ~/.config/opencode/opencode.jsonc. Reads the server from two environment variables:
-//   COLAB_QWEN_KEY = the QWEN_API_KEY notebook secret
+// opencode config for qopencode, which passes it as OPENCODE_CONFIG: opencode merges it into your own
+// config for that launch only, so plain `opencode` stays as it was. Reads three environment variables,
+// which qopencode sets for the server it picks:
 //   COLAB_QWEN_URL = https://YOUR-NGROK-DOMAIN.ngrok-free.app   (no trailing /v1)
+//   COLAB_QWEN_KEY = the QWEN_API_KEY notebook secret
+//   QWEN_CTX       = the server's context size, from the READY banner
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "colab/qwen3.8-27b",
@@ -9,7 +11,7 @@
   "provider": {
     "colab": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Colab T4 (Qwen3.8-27B)",
+      "name": "Colab/Kaggle (Qwen3.8-27B)",
       "options": {
         "baseURL": "{env:COLAB_QWEN_URL}/v1",
         "apiKey": "{env:COLAB_QWEN_KEY}",
@@ -21,7 +23,7 @@
           "name": "Qwen3.8 27B (Colab/Kaggle GPU)",
           "tool_call": true,
           "reasoning": true,
-          "limit": { "context": 49152, "output": 8192 },  // = context printed in the READY banner
+          "limit": { "context": {env:QWEN_CTX}, "output": 8192 },  // opencode fills {env:...} in before parsing
           // Thinking level: Ctrl+T cycles the variants (or `opencode run --variant xhigh`). Qwen3.8 knows
           // exactly these three levels. No variant = the server's default (medium).
           "variants": {
