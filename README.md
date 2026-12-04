@@ -30,6 +30,9 @@ The script reads the GPUs, then picks the best quant and context that fit. It us
 | Kaggle | P100 16 GB | IQ3_XS, 64k context | planned, not yet run |
 | Colab Pro | L4 24 GB | Q4_K_M, 128k context | planned, not yet run |
 | Colab Pro | A100 | Q8_0, 128k context | planned, not yet run |
+| Kaggle | TPU VM v5e-8 | bf16 via vllm-tpu, 256k context | experimental, not yet run |
+
+**TPU (Kaggle TPU VM v5e-8, experimental):** llama.cpp can't run on TPUs, so there the script serves the full bf16 weights (~55 GB, downloaded each session) with [vllm-tpu](https://github.com/vllm-project/tpu-inference) 0.28.0, 8-way tensor parallel. The recipe follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab), without its MTP patch, so MTP is off. The first start compiles TPU graphs: expect **20–40 min** before READY. Same secrets, same URL and key, nothing changes on the Mac. Kaggle gives about 20 TPU hours a week, with 9 h sessions.
 
 Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed than they add quality. Override with env vars: `QWEN_QUANT=Q4_K_M`, `QWEN_CTX=32768`, `QWEN_REASONING=medium`.
 
@@ -70,7 +73,7 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
    | `HF_TOKEN` | optional: faster Hugging Face downloads |
 
    - **Colab:** 🔑 in the left sidebar. Turn on **Notebook access** for each secret.
-   - **Kaggle:** Add-ons → Secrets. Also turn on Settings → Internet and set the Accelerator to **GPU T4 x2**.
+   - **Kaggle:** Add-ons → Secrets. Also turn on Settings → Internet and set the Accelerator to **GPU T4 x2** (or **TPU VM v5e-8**, see above). For each secret, tick **Attached** for this notebook.
 4. **GPU runtime**: on Colab, Runtime → Change runtime type → **T4 GPU**.
 5. **Mac**, once:
    ```bash
@@ -170,7 +173,9 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 | `clients/setup-mac.sh` | One-shot Mac setup for all three clients |
 
 ## Troubleshooting
-- **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`).
+- **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`). On a TPU the server log is `logs/vllm.log`.
+- **Kaggle: secrets "not found" even though you added them:** in Add-ons → Secrets, tick **Attached** next to each one for this notebook.
+- **Kaggle TPU: `jax sees 1 cpu device(s)` / `could not open the TPU`:** Kaggle sometimes starts a TPU session with no TPU attached. Stop the session and start it again.
 - **`401` from the Mac:** `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.
 - **ngrok `ERR_NGROK_...`:** check `NGROK_AUTHTOKEN` / `NGROK_DOMAIN`. Only one ngrok session per free account, so close other ngrok sessions.
 - **The banner shows a `trycloudflare.com` URL:** ngrok wasn't used, and the line above the banner says why. Run `qurl <that url>` on the Mac for this session, then fix the ngrok secrets for next time.
@@ -178,5 +183,5 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - **Claude Code: `Jinja Exception: System message must be at the beginning`:** Qwen's chat template only allows one system message, and Claude Code sends several. The server patches the template at startup (`--chat-template-file`). If you still see this, Run all again so the notebook pulls the latest script.
 - **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup-mac.sh`. It moves the profile into `~/.codex/colab.config.toml`.
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
-- **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
+- **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.

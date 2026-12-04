@@ -56,7 +56,7 @@ cat >> "$RC" <<'RCEOF'
 qctx()    {   # context size of the running server (it depends on the GPU) -> stdout; also syncs opencode's limit
   source ~/.config/colab-qwen/env
   local c oc=~/.config/opencode/opencode.jsonc
-  c=$(curl -s -m 8 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1" | grep -o '"n_ctx":[0-9]*' | head -1 | cut -d: -f2)
+  c=$(curl -s -m 8 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1" | grep -oE '"(n_ctx|max_model_len)":[0-9]+' | head -1 | cut -d: -f2)
   [ -n "$c" ] && [ -f "$oc" ] && sed -i '' -E "s/(\"context\": )[0-9]+/\1$c/" "$oc"
   echo "${c:-${QWEN_CTX:-49152}}"
 }

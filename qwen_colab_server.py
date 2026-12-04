@@ -1,6 +1,7 @@
 """
 Qwen3.8-27B -> private OpenAI-compatible API (for opencode agentic coding) on free/cheap
 notebook GPUs: Colab (T4 / L4 / A100), Kaggle (2x T4 / P100), or any Linux+NVIDIA box.
+Also Kaggle's TPU VM v5e-8 (experimental): full bf16 weights served by vllm-tpu instead.
 
 Hardware-aware: detects the GPUs, then picks the best quant + context that fit, the right
 llama.cpp binary, and agentic-coding server settings. Safe to re-run after any restart.
@@ -14,7 +15,7 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
   HF_TOKEN         optional
 Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=low
 """
-import json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
+import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
 from pathlib import Path
 
 # ----------------------------- config ---------------------------------------
@@ -103,6 +104,9 @@ LOG_DIR = ROOT / "logs"; LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # ----------------------------- hardware plan ---------------------------------
 def gpus():
+    if not shutil.which("nvidia-smi"):
+        sys.exit("!! No NVIDIA GPU or TPU found.\n"
+                 "   Colab: Runtime > Change runtime type > T4 GPU.  Kaggle: Accelerator > GPU T4 x2 or TPU VM v5e-8.")
     out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,compute_cap",
                           "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True).stdout
     res = []
@@ -277,10 +281,13 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None):
 
 
 def wait_healthy(proc, timeout=900):
-    t0 = time.time()
+    t0 = last = time.time()
     while time.time() - t0 < timeout:
         if proc.poll() is not None:
             return False
+        if time.time() - last >= 300:
+            last = time.time()
+            print(f"   ... still starting ({int(last - t0) // 60} min)", flush=True)
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3) as r:
                 if r.status == 200:
@@ -349,10 +356,140 @@ def banner(url, a, p):
     print("=" * 72 + "\n", flush=True)
 
 
+# ----------------------------- TPU (vLLM) ------------------------------------
+# llama.cpp has no TPU backend, so TPUs serve the full bf16 weights (~55 GB) with vllm-tpu,
+# 8-way tensor parallel. Recipe from github.com/ARahim3/kaggle-tpu-lab (MIT), without its MTP patch:
+# stock vllm-tpu 0.28.0 corrupts output with MTP on this model, so MTP stays off here.
+TPU_HF_REPO = "Qwen/Qwen3.8-27B"
+VLLM_TPU    = "0.28.0"
+TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
+TPU_SEQS    = 4
+TPU_VENV    = ROOT / "venv-tpu"
+TPU_PY      = TPU_VENV / "bin" / "python"
+
+
+def has_tpu():
+    return bool(glob.glob("/dev/accel*") or glob.glob("/dev/vfio/[0-9]*")
+                or any(k in os.environ for k in ("TPU_ACCELERATOR_TYPE", "TPU_NAME", "TPU_WORKER_ID")))
+
+
+def tpu_env():
+    env = dict(os.environ, VLLM_XLA_CACHE_PATH=str(ROOT / "xla_cache"),  # restarts skip recompiling
+               MIN_TOKEN_BUCKET="64", NUM_PRECOMPILE_WORKERS="4", HF_HOME=str(ROOT / "hf"))
+    env.pop("TPU_LIBRARY_PATH", None)        # the venv ships its own libtpu
+    return env
+
+
+def install_vllm_tpu():
+    ok = [str(TPU_PY), "-c", "import importlib.util as u; "
+          "assert u.find_spec('vllm') and u.find_spec('tpu_inference')"]
+    if TPU_PY.exists() and subprocess.run(ok, capture_output=True).returncode == 0:
+        return
+    shutil.rmtree(TPU_VENV, ignore_errors=True)
+    sh([sys.executable, "-m", "pip", "install", "-q", "uv"])
+    sh([sys.executable, "-m", "uv", "venv", str(TPU_VENV), "--python", sys.executable, "-q"])
+    # CPU torch: the default PyPI torch pulls ~3 GB of CUDA libraries a TPU never uses.
+    sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(TPU_PY),
+        "--torch-backend=cpu", f"vllm-tpu=={VLLM_TPU}"])
+    subprocess.run(ok, check=True)
+
+
+def tpu_devices():
+    code = ("import jax; d = jax.devices(); "
+            "print('TPU_CHECK', len(d), d[0].platform, '|', getattr(d[0], 'device_kind', ''))")
+    r = subprocess.run([str(TPU_PY), "-c", code], capture_output=True, text=True, env=tpu_env(), timeout=300)
+    m = re.search(r"TPU_CHECK (\d+) (\S+) \| (.*)", r.stdout)
+    restart = ("   Kaggle sometimes starts a TPU session without a TPU attached: stop the session and"
+               " start it again." if PLATFORM == "kaggle" else "")
+    if not m:
+        sys.exit("!! jax could not open the TPU:\n" + (r.stdout + r.stderr)[-1500:] + "\n" + restart)
+    n, plat, kind = int(m[1]), m[2], m[3].strip()
+    if plat != "tpu" or n < 8:
+        sys.exit(f"!! jax sees {n} {plat} device(s) {kind}. Qwen3.8-27B in bf16 needs 8 TPU chips "
+                 "(Kaggle: TPU VM v5e-8).\n" + restart)
+    if re.search(r"\bv[23]\b", kind):
+        sys.exit(f"!! {kind}: vllm-tpu supports TPU v5e / v6e / v7x only.")
+    return n, kind
+
+
+def install_tpu_weights():
+    # An attached Kaggle copy of Qwen/Qwen3.8-27B (any dataset named like qwen3-8-27b) skips the download.
+    for d in sorted(glob.glob("/kaggle/input/*") + glob.glob("/kaggle/input/datasets/*/*")):
+        if (re.search(r"qwen3[-_.]?8[-_.]?27b", Path(d).name, re.I) and Path(d, "config.json").exists()
+                and glob.glob(f"{d}/*.safetensors")):
+            print(f">> using the attached weights in {d}", flush=True)
+            return Path(d)
+    dest = ROOT / "models" / "Qwen3.8-27B"
+    have = sum(f.stat().st_size for f in dest.glob("*.safetensors")) if dest.exists() else 0
+    if shutil.disk_usage(ROOT).free + have < 60e9:
+        sys.exit(f"!! {ROOT} has {shutil.disk_usage(ROOT).free / 1e9:.0f} GB free; the bf16 weights need ~56 GB.")
+    hf = TPU_VENV / "bin" / "hf"            # the venv's huggingface_hub is recent; the image's may not be
+    if not hf.exists():
+        sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(TPU_PY), "huggingface_hub[hf_xet]"])
+    env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")
+    if secret("HF_TOKEN"):
+        env["HF_TOKEN"] = secret("HF_TOKEN")
+    sh([str(hf), "download", TPU_HF_REPO, "--local-dir", str(dest)], env=env)   # resumes; skips finished files
+    return dest
+
+
+def tpu_chat_template(model):
+    """Same system-message fix as the GPU path, and QWEN_REASONING as the default effort."""
+    f = Path(model, "chat_template.jinja")
+    t = f.read_text() if f.exists() else json.loads(Path(model, "tokenizer_config.json").read_text()).get("chat_template")
+    if not isinstance(t, str):
+        return None
+    new = (t.replace(SYS_RAISE, "{{- '<|im_start|>system\\n' + content + '<|im_end|>\\n' }}")
+            .replace("reasoning_effort|default('xhigh')", f"reasoning_effort|default('{REASONING}')"))
+    if new == t:
+        return None
+    out = ROOT / "chat_template_tpu.jinja"
+    out.write_text(new)
+    return out
+
+
+def tpu_server_cmd(model, ctx, tmpl):
+    cmd = [str(TPU_PY), "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
+           "--served-model-name", MODEL_ALIAS, "--host", "127.0.0.1", "--port", str(PORT),
+           "--api-key", API_KEY, "--tensor-parallel-size", "8",
+           "--max-model-len", str(ctx), "--max-num-seqs", str(TPU_SEQS),
+           "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
+           "--limit-mm-per-prompt", json.dumps({"image": 0, "video": 0})]   # text only: ~10 min less compiling
+    if tmpl:
+        cmd += ["--chat-template", str(tmpl)]
+    return cmd
+
+
+def main_tpu():
+    print(f">> {PLATFORM}: TPU found -> vllm-tpu {VLLM_TPU} (installing)  [workdir {ROOT}]", flush=True)
+    install_vllm_tpu()
+    n, kind = tpu_devices()
+    print(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx", flush=True)
+    model = install_tpu_weights()
+    tmpl = tpu_chat_template(model)
+    env, log = tpu_env(), LOG_DIR / "vllm.log"
+
+    def start(a):
+        print(f">> vllm ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min; log: {log})", flush=True)
+        return subprocess.Popen(tpu_server_cmd(model, a["ctx"], tmpl), env=env,
+                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+
+    attempts = [dict(ctx=TPU_CTX, mtp=False)]
+    if TPU_CTX > 131072:                    # out of HBM at full context -> retry smaller
+        attempts.append(dict(ctx=131072, mtp=False))
+    serve(start, attempts, dict(quant="bf16"), log, timeout=5400)
+
+
 # ----------------------------- main ------------------------------------------
 def main():
-    for pat in ("llama-server", "ngrok http", "cloudflared tunnel"):     # clean up a previous run
-        subprocess.run(["pkill", "-f", pat])
+    killed = False
+    for pat in ("llama-server", "ngrok http", "cloudflared tunnel",       # clean up a previous run
+                "vllm.entrypoints.openai.api_server", "VLLM::"):
+        killed |= subprocess.run(["pkill", "-f", pat]).returncode == 0
+    if killed:
+        time.sleep(5)                       # let the old server release the GPU/TPU
+    if not shutil.which("nvidia-smi") and has_tpu():
+        return main_tpu()
     g = gpus()
     p = plan(g)
     cc = min(x["cc"] for x in g)
@@ -373,23 +510,37 @@ def main():
 
     env = dict(os.environ, LD_LIBRARY_PATH=ld, CUDA_CACHE_MAXSIZE=str(4 << 30))  # keep all JIT'd kernels
     log = LOG_DIR / "llama-server.log"
-    srv = None
 
     def start(a):
         print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}  (log: {log})", flush=True)
         return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl), env=env,
-                                stdout=open(log, "ab"), stderr=subprocess.STDOUT)
+                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
 
+    serve(start, attempts, p, log)
+
+
+def stop(proc):
+    """Kill the server and everything it spawned (vLLM runs its engine in child processes)."""
+    try:
+        os.killpg(proc.pid, 9)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+    proc.wait()
+    time.sleep(3)
+
+
+def serve(start, attempts, p, log, timeout=900):
+    """Start the first config that comes up healthy, open the tunnel, then supervise both forever."""
     idx = 0
     while idx < len(attempts):
         srv = start(attempts[idx])
-        if wait_healthy(srv):
+        if wait_healthy(srv, timeout):
             break
-        srv.kill(); srv.wait()
+        stop(srv)
         print("!! failed to load; last log lines:\n" + "".join(open(log, errors="replace").readlines()[-12:]))
         idx += 1
     else:
-        raise SystemExit("llama-server would not start with any config; see log above.")
+        raise SystemExit(f"the server would not start with any config; see the log above ({log}).")
 
     tun, url = start_tunnel()
     if not url:
@@ -400,11 +551,12 @@ def main():
     while True:                                   # supervise forever
         time.sleep(30)
         if srv.poll() is not None:
-            print(f"!! llama-server exited ({srv.returncode}); restarting", flush=True)
+            print(f"!! server exited ({srv.returncode}); restarting", flush=True)
+            stop(srv)                             # its leftover workers may still hold the GPU/TPU
             srv = start(attempts[idx])
-            if not wait_healthy(srv) and idx + 1 < len(attempts):
-                srv.kill(); srv.wait(); idx += 1
-                srv = start(attempts[idx]); wait_healthy(srv)
+            if not wait_healthy(srv, timeout) and idx + 1 < len(attempts):
+                stop(srv); idx += 1
+                srv = start(attempts[idx]); wait_healthy(srv, timeout)
         misses = 0 if public_ok(url) else misses + 1
         if tun.poll() is not None or misses >= 3:
             print("!! tunnel down; restarting", flush=True)
