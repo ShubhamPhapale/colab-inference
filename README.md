@@ -1,13 +1,13 @@
 # colab-inference
 
-Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your Mac with **opencode**, **Claude Code** or **Codex**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on the Mac.
+Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your computer (macOS, Linux or Windows) with **opencode**, **Claude Code** or **Codex**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on your computer.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShubhamPhapale/colab-inference/blob/main/Qwen3.8-27B-Colab-Server.ipynb)
 
 ## How it works
 
 ```
-Mac: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.app ──▶ notebook GPU: llama-server
+Your computer: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your-domain>.ngrok-free.app ──▶ notebook GPU: llama-server
 ```
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server`**: the best engine for a T4. vLLM and SGLang can't fit a 27B model in 15 GB, and ExLlama needs newer GPUs. It serves three APIs at once:
@@ -17,7 +17,7 @@ Mac: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your
 - **Official prebuilt llama.cpp binary.** On a T4 the NVIDIA driver compiles its kernels on first start (about 1–3 min); nothing else to build.
 - **[bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF)**, with the quant chosen automatically for your GPU (below).
 - **MTP speculative decoding**: the model's built-in draft head roughly **doubles generation speed**.
-- **ngrok free static domain**: the same HTTPS URL forever. If the ngrok secrets are missing or ngrok won't connect, the notebook says why and falls back to a Cloudflare quick tunnel. That URL changes every restart; `qurl <url>` on the Mac switches every client to it.
+- **ngrok free static domain**: the same HTTPS URL forever. If the ngrok secrets are missing or ngrok won't connect, the notebook says why and falls back to a Cloudflare quick tunnel. That URL changes every restart; `qurl <url>` on your computer switches every client to it.
 - **Supervisor**: the notebook cell stays running and restarts the server or the tunnel if either dies. Before READY it sends one real request, so a setting that only fails on first use counts as a failed start. If the server crashes twice within 15 min, it moves on to the next setting (MTP off, then a smaller context), and it prints the log lines that explain the crash. The same request measures speed once: the READY banner shows prompt and generation tok/s.
 
 ### Adapts to the hardware it lands on
@@ -32,7 +32,7 @@ The script reads the GPUs, then picks the best quant and context that fit. It us
 | Colab Pro | A100 | Q8_0, 128k context | planned, not yet run |
 | Kaggle | TPU VM v5e-8 | bf16 via vllm-tpu, 256k context | experimental, not yet run |
 
-**TPU (Kaggle TPU VM v5e-8, experimental):** llama.cpp can't run on TPUs, so there the script serves the full bf16 weights (~55 GB, downloaded each session) with [vllm-tpu](https://github.com/vllm-project/tpu-inference), 8-way tensor parallel. It installs the latest vllm-tpu release (looked up on PyPI at each start), which reuses earlier turns of a conversation (prefix caching, added for this model family in 0.29). If the latest fails to install or start, it falls back to 0.28.0, which re-reads the whole conversation every turn (about 5 s per 50k tokens). The recipe follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab), which was tested on 0.28.0, without its MTP patch, so MTP is off. The first start compiles TPU graphs: expect **20–40 min** before READY. Same secrets, same URL and key, nothing changes on the Mac. Kaggle gives about 20 TPU hours a week, with 9 h sessions.
+**TPU (Kaggle TPU VM v5e-8, experimental):** llama.cpp can't run on TPUs, so there the script serves the full bf16 weights (~55 GB, downloaded each session) with [vllm-tpu](https://github.com/vllm-project/tpu-inference), 8-way tensor parallel. It installs the latest vllm-tpu release (looked up on PyPI at each start), which reuses earlier turns of a conversation (prefix caching, added for this model family in 0.29). If the latest fails to install or start, it falls back to 0.28.0, which re-reads the whole conversation every turn (about 5 s per 50k tokens). The recipe follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab), which was tested on 0.28.0, without its MTP patch, so MTP is off. The first start compiles TPU graphs: expect **20–40 min** before READY. Same secrets, same URL and key, nothing changes on your computer. Kaggle gives about 20 TPU hours a week, with 9 h sessions.
 
 Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed than they add quality. Override with env vars: `QWEN_QUANT=Q4_K_M`, `QWEN_CTX=32768`, `QWEN_REASONING=medium`.
 
@@ -56,16 +56,16 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 - Two server slots sharing one KV pool, so side requests (titles, summaries) **don't evict the main session's prompt cache**. Verified: a follow-up turn reused 24,933 of 24,961 tokens after a side request.
 - 8-bit KV cache plus flash attention: twice the context per GB. A host-RAM prompt cache adds more headroom.
 - Prompt batch size 2048 when it fits, else 1024, for faster prompt processing. With several GPUs, the last one gets fewer layers, because it also holds the output layer and MTP's working memory.
-- Reasoning effort `low` by default, because thinking tokens are expensive on a T4. See [Thinking level](#thinking-level).
+- Reasoning effort `medium` by default, a balance between answer quality and thinking time on a T4. See [Thinking level](#thinking-level).
 - Qwen's recommended sampling: temp 0.6, top_p 0.95, top_k 20.
 
 ### Thinking level
-Qwen3.8 has three levels: `low` (default here), `medium`, `xhigh`. Both servers use [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja): Qwen's template, which also accepts other clients' names (`high`/`max` → `xhigh`, `minimal`/`none` → `low`) and extra system messages, so Claude Code and Codex work. Set it per request with `reasoning_effort`, or change the GPU default with `QWEN_REASONING`.
+Qwen3.8 has three levels: `low`, `medium` (default here) and `xhigh`. Both servers use [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja): Qwen's template, which also accepts other clients' names (`high`/`max` → `xhigh`, `minimal`/`none` → `low`) and extra system messages, so Claude Code and Codex work. All three clients start at `medium`; switching is per client, below. Set it per request with `reasoning_effort`, or change the server's default with `QWEN_REASONING` (GPU).
 
 ## One-time setup (about 5 min)
 
 1. **ngrok**: sign up free at [ngrok.com](https://ngrok.com). Copy your [authtoken](https://dashboard.ngrok.com/get-started/your-authtoken) and claim your free static domain under **Domains**.
-2. **API key**: on your Mac run `openssl rand -hex 32` and copy the output.
+2. **API key**: run `openssl rand -hex 32` (Windows PowerShell: `-join ((1..32) | % { '{0:x2}' -f (Get-Random -Max 256) })`) and copy the output.
 3. **Notebook secrets**: these are tied to your account and survive every restart. Add the following:
 
    | Secret | Value |
@@ -78,20 +78,25 @@ Qwen3.8 has three levels: `low` (default here), `medium`, `xhigh`. Both servers 
    - **Colab:** 🔑 in the left sidebar. Turn on **Notebook access** for each secret.
    - **Kaggle:** Add-ons → Secrets. Also turn on Settings → Internet and set the Accelerator to **GPU T4 x2** (or **TPU VM v5e-8**, see above). For each secret, tick **Attached** for this notebook.
 4. **GPU runtime**: on Colab, Runtime → Change runtime type → **T4 GPU**.
-5. **Mac**, once:
-   ```bash
-   git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
-   bash ~/colab-inference/clients/setup-mac.sh     # asks for your ngrok domain + the key from step 2
-   ```
-   That configures all three clients (details below). For manual setup instead, export `COLAB_QWEN_KEY` and `COLAB_QWEN_URL` (e.g. `https://your-name.ngrok-free.app`, no `/v1`) in `~/.zshrc`.
+5. **Your computer**, once: run the setup script below. It asks for your ngrok domain and the key from step 2.
 
-## Use it from your Mac
+## Use it from your computer
 
 ### Fast path: one command sets up all three clients
+Install the clients you want ([opencode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex)), then:
+
+macOS / Linux:
 ```bash
 git clone https://github.com/ShubhamPhapale/colab-inference ~/colab-inference
-bash ~/colab-inference/clients/setup-mac.sh     # asks for your ngrok domain (or server URL) + API key
-source ~/.zshrc
+bash ~/colab-inference/clients/setup.sh     # asks for your ngrok domain (or server URL) + API key
+```
+Windows (PowerShell):
+```powershell
+git clone https://github.com/ShubhamPhapale/colab-inference $HOME\colab-inference
+powershell -ExecutionPolicy Bypass -File $HOME\colab-inference\clients\setup.ps1
+```
+Then open a new terminal:
+```bash
 qcheck        # lists qwen3.8-27b once the notebook says READY
 opencode      # uses colab/qwen3.8-27b
 qclaude       # Claude Code on your server (plain `claude` unchanged)
@@ -99,23 +104,24 @@ qcodex        # Codex on your server (plain `codex` unchanged)
 qurl <url>    # the notebook printed a different URL? point every client at it
 ```
 What it does:
-- Stores the key and URL in `~/.config/colab-qwen/env` (readable only by you) and sources it from `~/.zshrc`. Every client reads the URL from this one file.
+- Stores the key and URL in one place that every client reads: `~/.config/colab-qwen/env` (readable only by you, loaded from `~/.zshrc` or `~/.bashrc`), or on Windows your user environment variables `COLAB_QWEN_URL` and `COLAB_QWEN_KEY`.
 - Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
 - Adds a `colab` profile to Codex in its own file, `~/.codex/colab.config.toml`, so your default Codex model stays the default.
-- Adds the `qclaude`, `qcodex`, `qcheck`, `qurl` and `qctx` shortcuts. The context size is read from the server each time, so moving to a bigger GPU needs no changes on the Mac.
+- Adds the `qclaude`, `qcodex`, `qcheck`, `qurl` and `qctx` shortcuts (on Windows, to your PowerShell profile). The context size is read from the server each time, so moving to a bigger GPU needs no changes on your computer.
+- Windows: if PowerShell blocks profile scripts, the script prints the one command that allows them.
 
-Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup-mac.sh`.
+Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup.sh` (Windows: set `$env:QWEN_URL` and `$env:QWEN_KEY` first).
 
 Manual setup for each client:
 
-The `READY` banner in the notebook prints the URL and the context size. The configs below read the URL from `COLAB_QWEN_URL` (no `/v1`) and the key from `COLAB_QWEN_KEY`, so export both in `~/.zshrc`.
+The `READY` banner in the notebook prints the URL and the context size. The configs below read the URL from `COLAB_QWEN_URL` (no `/v1`) and the key from `COLAB_QWEN_KEY`, so export both in your shell profile.
 
 ### opencode
 ```bash
 mkdir -p ~/.config/opencode && cp ~/colab-inference/clients/opencode.jsonc ~/.config/opencode/opencode.jsonc
 opencode
 ```
-Thinking level: **Ctrl+T** cycles the `low` / `medium` / `xhigh` variants in the TUI (`opencode run --variant xhigh "..."` on the command line). With no variant picked, the server default applies (`low`). Each variant is sent as `reasoning_effort`.
+Thinking level: **Ctrl+T** cycles the `low` / `medium` / `xhigh` variants in the TUI (`opencode run --variant xhigh "..."` on the command line). With no variant picked, the server default applies (`medium`). Each variant is sent as `reasoning_effort`.
 
 ### Claude Code
 `clients/claude-code.sh` points Claude Code at the server through its Anthropic-compatible API. Use it per-terminal, so your normal Claude login is untouched:
@@ -124,10 +130,11 @@ echo 'qclaude() { ( source ~/colab-inference/clients/claude-code.sh && claude "$
 qclaude
 ```
 Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode. `qclaude` asks the server for its context size and sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to it, so Claude Code knows the real window. Without it, Claude Code assumes 1M tokens and never compacts. Set `QWEN_CTX` if your banner shows a different context.
+Thinking level: `qclaude` starts at `medium`; change it in the session with `/effort`, or start with `qclaude --effort xhigh`. Claude Code's `high`/`max` map to Qwen's `xhigh`.
 
 ### Codex
 Copy `clients/codex-colab.config.toml` to `~/.codex/colab.config.toml` and set your domain in it. Then run `codex -p colab -c model_context_window=49152`. It uses the Responses API. Current Codex reads profiles from `<name>.config.toml`, and it refuses to start if `config.toml` still contains a `[profiles.colab]` table, so remove that table if an older setup added it.
-Thinking level: the profile sets `low`; pick another per launch with `qcodex -c model_reasoning_effort=xhigh` (or `medium`). Codex's `/model` menu only lists its own models, so it can't switch Qwen's level there.
+Thinking level: the profile sets `medium`; pick another per launch with `qcodex -c model_reasoning_effort=xhigh` (or `medium`). Codex's `/model` menu only lists its own models, so it can't switch Qwen's level there.
 
 ### Anything else
 Any OpenAI- or Anthropic-compatible client works:
@@ -140,7 +147,7 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 ## Daily use
 1. Open the notebook (badge above) → **Runtime → Run all**.
 2. Wait for `READY`.
-3. Code from your Mac.
+3. Code from your computer.
 
 **If it disconnects:** Run all again. Same URL, same key; your clients just retry.
 
@@ -155,7 +162,7 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - A 256-bit random key (`openssl rand -hex 32`) can't be guessed.
 - API only: the built-in web chat UI is disabled, so the root page returns `404`.
 - HTTPS end to end.
-- Keep the key in the notebook secrets and your Mac's shell profile only. **Never commit it to this repo.**
+- Keep the key in the notebook secrets and your computer's shell profile (or user environment variables) only. **Never commit it to this repo.**
 - If it leaks: change `QWEN_API_KEY` and `COLAB_QWEN_KEY`, then Run all. The old key stops working.
 
 ## What survives a restart
@@ -178,18 +185,19 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 | `clients/opencode.jsonc` | opencode provider config |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
-| `clients/setup-mac.sh` | One-shot Mac setup for all three clients |
+| `clients/setup.sh` | One-shot setup for all three clients, macOS and Linux |
+| `clients/setup.ps1` | The same for Windows (PowerShell) |
 
 ## Troubleshooting
 - **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`). On a TPU the server log is `logs/vllm.log`.
 - **Kaggle: secrets "not found" even though you added them:** in Add-ons → Secrets, tick **Attached** next to each one for this notebook.
 - **Kaggle TPU: `jax sees 1 cpu device(s)` / `could not open the TPU`:** Kaggle sometimes starts a TPU session with no TPU attached. Stop the session and start it again.
-- **`401` from the Mac:** `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.
+- **`401` from your computer:** `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.
 - **ngrok `ERR_NGROK_...`:** check `NGROK_AUTHTOKEN` / `NGROK_DOMAIN`. Only one ngrok session per free account, so close other ngrok sessions.
-- **The banner shows a `trycloudflare.com` URL:** ngrok wasn't used, and the line above the banner says why. Run `qurl <that url>` on the Mac for this session, then fix the ngrok secrets for next time.
+- **The banner shows a `trycloudflare.com` URL:** ngrok wasn't used, and the line above the banner says why. Run `qurl <that url>` on your computer for this session, then fix the ngrok secrets for next time.
 - **A brand-new Cloudflare fallback URL doesn't resolve:** wait a minute for DNS to propagate.
 - **Claude Code: `Jinja Exception: System message must be at the beginning`**, or **`reasoning_effort "high" is not supported`:** the server is using the model's own template instead of [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja). The script fetches it from this repo and prints a warning if that fails. Run all again.
-- **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup-mac.sh`. It moves the profile into `~/.codex/colab.config.toml`.
+- **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup.sh`. It moves the profile into `~/.codex/colab.config.toml`.
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
 - **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.

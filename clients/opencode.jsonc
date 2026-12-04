@@ -1,7 +1,7 @@
-// Mac: save as ~/.config/opencode/opencode.jsonc
-// then in ~/.zshrc:
-//   export COLAB_QWEN_KEY="<same value as the QWEN_API_KEY Colab secret>"
-//   export COLAB_QWEN_URL="https://YOUR-NGROK-DOMAIN.ngrok-free.app"   (no trailing /v1)
+// opencode config, written by clients/setup.sh (macOS/Linux) or setup.ps1 (Windows) to
+// ~/.config/opencode/opencode.jsonc. Reads the server from two environment variables:
+//   COLAB_QWEN_KEY = the QWEN_API_KEY notebook secret
+//   COLAB_QWEN_URL = https://YOUR-NGROK-DOMAIN.ngrok-free.app   (no trailing /v1)
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "colab/qwen3.8-27b",
@@ -23,7 +23,7 @@
           "reasoning": true,
           "limit": { "context": 49152, "output": 8192 },  // = context printed in the READY banner
           // Thinking level: Ctrl+T cycles the variants (or `opencode run --variant xhigh`). Qwen3.8 knows
-          // exactly these three levels. No variant = the server's default (QWEN_REASONING, "low").
+          // exactly these three levels. No variant = the server's default (medium).
           "variants": {
             "low":    { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },

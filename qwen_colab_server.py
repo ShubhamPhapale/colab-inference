@@ -13,7 +13,7 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
   NGROK_AUTHTOKEN  ngrok authtoken                        - for a stable URL
   NGROK_DOMAIN     your free ngrok static domain          - for a stable URL
   HF_TOKEN         optional
-Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=low
+Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
 """
 
 import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, time, urllib.request
@@ -27,7 +27,7 @@ HF_REPO     = "bartowski/Qwen3.8-27B-GGUF"
 MODEL_ALIAS = "qwen3.8-27b"
 QUANT       = os.environ.get("QWEN_QUANT", "auto")        # auto | e.g. IQ3_XS, Q4_K_M, Q6_K
 CTX         = int(os.environ.get("QWEN_CTX", "0"))        # 0 = auto (largest sensible that fits)
-REASONING   = os.environ.get("QWEN_REASONING", "low")     # low|medium|xhigh (GPU; see templates/)
+REASONING   = os.environ.get("QWEN_REASONING", "medium")     # low|medium|xhigh (GPU; see templates/)
 PORT        = 8091                                     # 8080 is taken by Colab itself
 LLAMA_TAG   = "b12966"
 REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
@@ -563,9 +563,9 @@ def banner(url, a, p):
             print(f"          speed    : {SPEED}")
     print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
     print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
-    print("  Mac clients read the context size from the server (qctx); nothing to change.")
+    print("  Clients read the context size from the server (qctx); nothing to change.")
     if "trycloudflare.com" in url:
-        print(f"  Temporary URL. On your Mac run:  qurl {url}")
+        print(f"  Temporary URL. On your computer run:  qurl {url}")
     print("=" * 72 + "\n", flush=True)
 
 

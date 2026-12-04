@@ -1,7 +1,8 @@
 # Claude Code -> your Colab/Kaggle Qwen server (Anthropic Messages API at /v1/messages).
-# Reads COLAB_QWEN_URL and COLAB_QWEN_KEY from ~/.config/colab-qwen/env (written by setup-mac.sh;
+# Reads COLAB_QWEN_URL and COLAB_QWEN_KEY from ~/.config/colab-qwen/env (written by setup.sh;
 # change the URL with `qurl <new-url>`). Use it per-terminal so your normal Claude Code login is untouched:
-#   qclaude() { ( source ~/.config/colab-qwen/claude-code.sh && claude "$@" ) }
+#   qclaude() { ( source ~/.config/colab-qwen/claude-code.sh && claude --effort medium "$@" ) }
+# --effort medium is the default level; a later `qclaude --effort xhigh` or /effort in the session overrides it.
 [ -f ~/.config/colab-qwen/env ] && source ~/.config/colab-qwen/env
 export ANTHROPIC_BASE_URL="$COLAB_QWEN_URL"           # no /v1: Claude Code adds /v1/messages
 export ANTHROPIC_AUTH_TOKEN="$COLAB_QWEN_KEY"

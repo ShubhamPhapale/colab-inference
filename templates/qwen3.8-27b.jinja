@@ -1,7 +1,7 @@
 {#- Qwen3.8-27B chat template for colab-inference.
     Base: the official template (Qwen/Qwen3.8-27B, Apache-2.0) as embedded in bartowski/Qwen3.8-27B-GGUF,
     i.e. without the training-only {% generation %} tags. Changes, each marked "colab-inference:" below:
-    1. Default reasoning effort low instead of xhigh (thinking tokens are slow on a T4).
+    1. Default reasoning effort medium instead of xhigh (thinking tokens are slow on a T4).
     2. Effort names other clients send are accepted: minimal/none -> low, high/max -> xhigh.
        The model itself only knows low, medium and xhigh; anything else used to be an error.
     3. A system message after the first is rendered as a system turn instead of raising an error
@@ -52,8 +52,8 @@
 {%- endif %}
 {%- set reasoning_instructions = '' %}
 {%- if enable_thinking is undefined or enable_thinking is true %}
-    {#- colab-inference: default low; accept other clients' effort names #}
-    {%- set resolved_reasoning_effort = reasoning_effort|default('low') %}
+    {#- colab-inference: default medium; accept other clients' effort names #}
+    {%- set resolved_reasoning_effort = reasoning_effort|default('medium') %}
     {%- if resolved_reasoning_effort in ('minimal', 'none') %}
         {%- set resolved_reasoning_effort = 'low' %}
     {%- elif resolved_reasoning_effort in ('high', 'max') %}

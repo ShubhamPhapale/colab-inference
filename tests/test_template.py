@@ -39,8 +39,8 @@ def test_other_clients_effort_names_map_to_native_levels(alias, native):
     assert render(reasoning_effort=alias) == render(reasoning_effort=native)
 
 
-def test_default_effort_is_low():
-    assert render() == render(reasoning_effort="low")
+def test_default_effort_is_medium():
+    assert render() == render(reasoning_effort="medium")
 
 
 def test_unknown_effort_is_still_an_error():

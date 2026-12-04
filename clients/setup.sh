@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# One-shot Mac setup for the Colab/Kaggle Qwen3.8-27B server.
-#   bash ~/colab-inference/clients/setup-mac.sh
-#   QWEN_URL=your-name.ngrok-free.app QWEN_KEY=... bash setup-mac.sh     (non-interactive)
+# One-shot macOS/Linux setup for the Colab/Kaggle Qwen3.8-27B server (Windows: setup.ps1).
+#   bash ~/colab-inference/clients/setup.sh
+#   QWEN_URL=your-name.ngrok-free.app QWEN_KEY=... bash setup.sh     (non-interactive)
 # Sets up opencode, Claude Code (qclaude) and Codex (qcodex). Safe to re-run: press Enter to keep
 # the current URL/key; shortcuts and configs are refreshed, replaced configs are backed up.
 #
@@ -57,10 +57,12 @@ qctx()    {   # context size of the running server (it depends on the GPU) -> st
   source ~/.config/colab-qwen/env
   local c oc=~/.config/opencode/opencode.jsonc
   c=$(curl -s -m 8 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1" | grep -oE '"(n_ctx|max_model_len)":[0-9]+' | head -1 | cut -d: -f2)
-  [ -n "$c" ] && [ -f "$oc" ] && sed -i '' -E "s/(\"context\": )[0-9]+/\1$c/" "$oc"
+  if [ -n "$c" ] && [ -f "$oc" ]; then
+    sed -E "s/(\"context\": )[0-9]+/\1$c/" "$oc" > "$oc.tmp" && cat "$oc.tmp" > "$oc"; rm -f "$oc.tmp"
+  fi
   echo "${c:-${QWEN_CTX:-49152}}"
 }
-qclaude() { local c; c=$(qctx); ( export QWEN_CTX=$c; source ~/.config/colab-qwen/claude-code.sh && claude "$@" ) }
+qclaude() { local c; c=$(qctx); ( export QWEN_CTX=$c; source ~/.config/colab-qwen/claude-code.sh && claude --effort medium "$@" ) }
 qcodex()  { local c; c=$(qctx); source ~/.config/colab-qwen/env; codex -p colab -c "model_providers.colab.base_url=\"$COLAB_QWEN_URL/v1\"" -c model_context_window=$c "$@"; }
 qcheck()  { source ~/.config/colab-qwen/env; curl -s -m 20 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1"; echo; echo "context: $(qctx) tokens (opencode limit synced)"; }
 qurl()    {   # qurl https://<new>.trycloudflare.com   -> point every client at a new server URL

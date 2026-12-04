@@ -1,11 +1,11 @@
 # Codex -> your Colab/Kaggle Qwen server (OpenAI Responses API at /v1/responses).
 # Codex profile file: save as ~/.codex/colab.config.toml (your normal ~/.codex/config.toml stays the default),
-# then run:  codex -p colab -c model_context_window=49152      (or the `qcodex` shortcut from setup-mac.sh)
+# then run:  codex -p colab -c model_context_window=49152      (or the `qcodex` shortcut from setup.sh / setup.ps1)
 # Newer Codex refuses `[profiles.colab]` inside config.toml; profiles live in <name>.config.toml.
 # Needs COLAB_QWEN_KEY in your shell. qcodex also passes the current COLAB_QWEN_URL as base_url.
 model = "qwen3.8-27b"
 model_provider = "colab"
-model_reasoning_effort = "low"   # Qwen3.8: low | medium | xhigh. Per launch: qcodex -c model_reasoning_effort=xhigh
+model_reasoning_effort = "medium"   # Qwen3.8: low | medium | xhigh. Per launch: qcodex -c model_reasoning_effort=xhigh
 
 [model_providers.colab]
 name = "Colab Qwen3.8-27B"
