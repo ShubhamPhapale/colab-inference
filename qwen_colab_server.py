@@ -39,6 +39,11 @@ N_SLOTS = 2                                              # main agent + side req
 # actually usable, plus CUDA context, compute buffers and the MTP draft context.
 GPU_OVERHEAD = 0.95e9                                    # per GPU
 SAFETY = 0.3e9                                           # headroom
+# Multi-GPU: llama.cpp splits layers evenly, but the LAST GPU also holds the output layer and the
+# MTP draft context's compute buffer (2860 MiB at ubatch 2048 on Kaggle 2x T4, measured), so it
+# overflowed while GPU 0 had room. The layer split (-ts) gives the last GPU that much less.
+LAST_GPU_EXTRA = 0.8e9                                   # output layer + cuBLAS workspace
+MTP_DRAFT_PER_1K_UB = 1.45e9                             # MTP draft compute buffer per 1024 ubatch
 # Best quality first. Never go below IQ3_XXS: tool-calling falls apart at 2-bit.
 QUANT_LADDER = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "IQ3_M", "IQ3_XS", "IQ3_XXS"]
 CTX_STEPS = [131072, 98304, 65536, 49152, 40960, 32768, 24576, 16384]
@@ -281,7 +286,16 @@ if not API_KEY:
     print("!! No QWEN_API_KEY secret - generated a temporary key (changes on every restart).")
 
 
-def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None):
+def tensor_split(g, mtp, ub):
+    """-ts weights for multi-GPU: each GPU's usable memory, minus the last GPU's extra load."""
+    if len(g) < 2:
+        return None
+    extra = LAST_GPU_EXTRA + (MTP_DRAFT_PER_1K_UB * ub / 1024 if mtp else 0)
+    w = [x["vram"] - GPU_OVERHEAD - (extra if i == len(g) - 1 else 0) for i, x in enumerate(g)]
+    return ",".join(f"{max(v, 1e9) / 1e9:.1f}" for v in w)
+
+
+def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
     cmd = [str(server), "-m", str(model), "--alias", MODEL_ALIAS,
            "--host", "127.0.0.1", "--port", str(PORT), "--api-key", API_KEY,
            "-ngl", "all", "-fa", "on",
@@ -294,6 +308,8 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None):
            "--no-ui", "--no-mmproj"]                        # API only: no web chat page on the public URL
     if mtp:
         cmd += ["--spec-type", "draft-mtp"]
+    if ts:
+        cmd += ["-ts", ts]
     if tmpl:
         cmd += ["--chat-template-file", str(tmpl)]
     return cmd
@@ -526,19 +542,45 @@ def main():
 
     # Spare VRAM -> bigger prompt-processing batches (prefill dominates agentic coding).
     spare = p["budget"] - need(p["size"], p["ctx"])
-    ub = 2048 if spare > 1.5e9 else 1024      # 1024 is already inside GPU_OVERHEAD
-    attempts = [dict(ctx=p["ctx"], mtp=True, ub=ub), dict(ctx=p["ctx"], mtp=False, ub=ub)]
+    # 1024 is already inside GPU_OVERHEAD. 2048 is faster but doubles the MTP draft buffer, which on
+    # multi-GPU all lands on the last GPU: try it first, the self-test drops to 1024 if it doesn't fit.
+    ubs = [2048, 1024] if spare > 1.5e9 else [1024]
+    attempts = [dict(ctx=p["ctx"], mtp=m, ub=u) for m in (True, False) for u in ubs]
     attempts += [dict(ctx=c, mtp=True, ub=1024) for c in CTX_STEPS if c < p["ctx"]][:3]
+    for a in attempts:
+        a["ts"] = tensor_split(g, a["mtp"], a["ub"])
 
     env = dict(os.environ, LD_LIBRARY_PATH=ld, CUDA_CACHE_MAXSIZE=str(4 << 30))  # keep all JIT'd kernels
     log = LOG_DIR / "llama-server.log"
 
     def start(a):
-        print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}  (log: {log})", flush=True)
-        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl), env=env,
+        print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
+              + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {log})", flush=True)
+        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"]), env=env,
                                 stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
 
     serve(start, attempts, p, log)
+
+
+def self_test(proc, timeout=600):
+    """One real ~1.5k-token request before READY: some allocations (e.g. cuBLAS workspaces) only
+    happen on the first request, and a config that dies there should count as a failed load."""
+    body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 8, "messages": [
+        {"role": "user", "content": "lorem ipsum " * 700 + "\nReply with OK."}]}).encode()
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={
+        "Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            ok = r.status == 200
+    except Exception as e:
+        print(f"!! self-test request failed: {e}", flush=True)
+        ok = False
+    time.sleep(2)
+    return ok and proc.poll() is None
+
+
+def up(proc, timeout):
+    return wait_healthy(proc, timeout) and self_test(proc)
 
 
 def log_excerpt(log, n=15):
@@ -568,7 +610,7 @@ def serve(start, attempts, p, log, timeout=900):
     idx = 0
     while idx < len(attempts):
         srv = start(attempts[idx])
-        if wait_healthy(srv, timeout):
+        if up(srv, timeout):
             break
         stop(srv)
         print(f"!! failed to load; from {log}:\n" + log_excerpt(log), flush=True)
@@ -592,7 +634,7 @@ def serve(start, attempts, p, log, timeout=900):
                 idx, crashes = idx + 1, []
                 print(f"!! crashed twice in 15 min; switching to {attempts[idx]}", flush=True)
             srv = start(attempts[idx])
-            while not wait_healthy(srv, timeout) and idx + 1 < len(attempts):
+            while not up(srv, timeout) and idx + 1 < len(attempts):
                 stop(srv); idx += 1
                 srv = start(attempts[idx])
             banner(url, attempts[idx], p)
