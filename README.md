@@ -174,6 +174,7 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
 | `templates/qwen3.8-27b.jinja` | Chat template both servers use: Qwen's, with the changes listed in its header |
 | `tests/` | pytest suite for the template and the script's pure functions |
+| `LICENSE` | MIT |
 | `clients/opencode.jsonc` | opencode provider config |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
@@ -200,3 +201,6 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) by the Qwen team (Apache-2.0). `templates/qwen3.8-27b.jinja` is derived from its chat template.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) and [bartowski's GGUF quants](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF).
 - [vllm-tpu / tpu-inference](https://github.com/vllm-project/tpu-inference); the TPU setup follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab) (MIT).
+
+## License
+[MIT](LICENSE). The model and the chat template it's derived from are Apache-2.0 (Qwen).
