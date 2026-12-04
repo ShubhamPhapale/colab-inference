@@ -158,7 +158,7 @@ Each notebook then joins as `qwen-<platform>-<gpu>`: `qwen-colab-t4`, `qwen-kagg
 - `qopencode`, `qclaude` and `qcodex` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
 - `QWEN_SERVER=tpu qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='tpu'`). `QWEN_SERVER=public` uses the ngrok URL.
 
-Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. One server can still hold your ngrok URL for devices without Tailscale.
+Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. The first server to start also holds your ngrok URL, for devices without Tailscale; the others get a Cloudflare URL, which you can ignore.
 
 ## Daily use
 1. Open the notebook (badge above) → **Runtime → Run all**.

@@ -574,12 +574,16 @@ def start_tunnel():
                              stdout=open(log_path, "ab"), stderr=subprocess.STDOUT)
         for _ in range(15):
             time.sleep(2)
-            if public_ok(f"https://{dom}"):
+            if ngrok_holds(p, f"https://{dom}") and public_ok(f"https://{dom}"):
                 return p, f"https://{dom}"
         p.kill(); p.wait()
         tail = "".join(open(log_path, errors="replace").readlines()[-6:])
-        print(f"!! ngrok did not come up (another ngrok session running? wrong token/domain?):\n{tail}"
-              "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
+        if "ERR_NGROK_334" in tail:                  # another server of yours already holds the URL
+            print(f"!! https://{dom} is already served by another running server: this one gets a"
+                  " Cloudflare quick tunnel (with Tailscale, clients find it on the tailnet anyway)", flush=True)
+        else:
+            print(f"!! ngrok did not come up (wrong token/domain? another ngrok session?):\n{tail}"
+                  "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
     else:
         missing = [n for n, v in (("NGROK_AUTHTOKEN", tok), ("NGROK_DOMAIN", dom)) if not v]
         where = ("Kaggle: Add-ons > Secrets, tick 'Attached' for each" if PLATFORM == "kaggle"
@@ -597,6 +601,20 @@ def start_tunnel():
             return p, m.group(0)
         time.sleep(1)
     return p, None
+
+
+def ngrok_holds(proc, url):
+    """True if this ngrok process is serving `url`. Checked through ngrok's local agent API, because
+    the URL itself may answer from another of your servers that already holds it (ERR_NGROK_334)."""
+    if proc.poll() is not None:
+        return False
+    for path, field in (("endpoints", "url"), ("tunnels", "public_url")):    # tunnels: older agents
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:4040/api/{path}", timeout=3) as r:
+                return any(e.get(field, "").rstrip("/") == url for e in json.load(r).get(path, []))
+        except Exception:
+            continue
+    return False
 
 
 def public_ok(url):
@@ -627,7 +645,7 @@ def banner(url, a, p, tailnet=None):
     print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
     print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
     print("  Clients read the context size from the server (qctx); nothing to change.")
-    if "trycloudflare.com" in url:
+    if "trycloudflare.com" in url and not tailnet:
         print(f"  Temporary URL. On your computer run:  qurl {url}")
     print("=" * 72 + "\n", flush=True)
 
