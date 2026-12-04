@@ -382,10 +382,21 @@ def banner(url, a, p):
 # 8-way tensor parallel. Recipe from github.com/ARahim3/kaggle-tpu-lab (MIT), without its MTP patch:
 # stock vllm-tpu 0.28.0 corrupts output with MTP on this model, so MTP stays off here.
 TPU_HF_REPO = "Qwen/Qwen3.8-27B"
-# Newest first. 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention models like
-# this one (tpu-inference #3422); 0.28.0 re-reads the whole conversation every turn but is the
-# version the recipe tested, so it is the fallback.
-VLLM_TPU_VERSIONS = ["0.34.0", "0.28.0"]
+# The latest release first: 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention
+# models like this one (tpu-inference #3422). 0.28.0 re-reads the whole conversation every turn but
+# is the version the recipe tested, so it is the fallback.
+VLLM_TPU_FALLBACK = "0.28.0"
+
+
+def latest_vllm_tpu():
+    try:
+        with urllib.request.urlopen("https://pypi.org/pypi/vllm-tpu/json", timeout=20) as r:
+            v = json.load(r)["info"]["version"]          # newest non-pre-release
+        if re.fullmatch(r"\d+(\.\d+)+", v):
+            return v
+    except Exception as e:
+        print(f"!! could not look up the latest vllm-tpu ({e})", flush=True)
+    return None
 TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
 TPU_SEQS    = 4
 
@@ -489,7 +500,7 @@ def tpu_server_cmd(ver, model, ctx, tmpl):
            "--max-model-len", str(ctx), "--max-num-seqs", str(TPU_SEQS),
            "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
            "--limit-mm-per-prompt", json.dumps({"image": 0, "video": 0})]   # text only: ~10 min less compiling
-    if ver != "0.28.0":                     # reuse earlier turns' prompt (0.28.0 has it off for this model)
+    if ver != VLLM_TPU_FALLBACK:            # reuse earlier turns' prompt (0.28.0 has it off for this model)
         cmd += ["--enable-prefix-caching"]
     if tmpl:
         cmd += ["--chat-template", str(tmpl)]
@@ -498,7 +509,7 @@ def tpu_server_cmd(ver, model, ctx, tmpl):
 
 def main_tpu():
     print(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]", flush=True)
-    vers = VLLM_TPU_VERSIONS[:]
+    vers = list(dict.fromkeys(v for v in (latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
     while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
         vers.pop(0)
     if not vers:
