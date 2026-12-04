@@ -22,12 +22,12 @@
           "tool_call": true,
           "reasoning": true,
           "limit": { "context": 49152, "output": 8192 },  // = context printed in the READY banner
-          // Thinking level: pick a variant (TUI variant switch, or `opencode run --variant high`).
-          // No variant = the server's default (QWEN_REASONING, "low").
+          // Thinking level: Ctrl+T cycles the variants (or `opencode run --variant xhigh`). Qwen3.8 knows
+          // exactly these three levels. No variant = the server's default (QWEN_REASONING, "low").
           "variants": {
             "low":    { "reasoningEffort": "low" },
             "medium": { "reasoningEffort": "medium" },
-            "high":   { "reasoningEffort": "high" }
+            "xhigh":  { "reasoningEffort": "xhigh" }
           }
         }
       }

@@ -5,6 +5,7 @@
 # Needs COLAB_QWEN_KEY in your shell. qcodex also passes the current COLAB_QWEN_URL as base_url.
 model = "qwen3.8-27b"
 model_provider = "colab"
+model_reasoning_effort = "low"   # Qwen3.8: low | medium | xhigh. Per launch: qcodex -c model_reasoning_effort=xhigh
 
 [model_providers.colab]
 name = "Colab Qwen3.8-27B"
