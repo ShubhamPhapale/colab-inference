@@ -541,6 +541,18 @@ def main():
     serve(start, attempts, p, log)
 
 
+def log_excerpt(log, n=15):
+    """The lines around the last real error in the log (the message, not the backtrace under it)."""
+    lines = open(log, errors="replace").readlines()[-400:]
+    frame = re.compile(r"^\s*(/\S+\(|#\d+\s|\[0x)|\(\+0x[0-9a-f]+\)")
+    hits = [i for i, l in enumerate(lines) if not frame.search(l)
+            and re.search(r"error|assert|abort|fail|out of memory|exception|what\(\)", l, re.I)]
+    if not hits:
+        return "".join(lines[-n:])
+    h = hits[-1]
+    return "".join(lines[max(0, h - 6):h + 4])
+
+
 def stop(proc):
     """Kill the server and everything it spawned (vLLM runs its engine in child processes)."""
     try:
@@ -559,7 +571,7 @@ def serve(start, attempts, p, log, timeout=900):
         if wait_healthy(srv, timeout):
             break
         stop(srv)
-        print("!! failed to load; last log lines:\n" + "".join(open(log, errors="replace").readlines()[-12:]))
+        print(f"!! failed to load; from {log}:\n" + log_excerpt(log), flush=True)
         idx += 1
     else:
         raise SystemExit(f"the server would not start with any config; see the log above ({log}).")
@@ -573,8 +585,7 @@ def serve(start, attempts, p, log, timeout=900):
     while True:                                   # supervise forever
         time.sleep(30)
         if srv.poll() is not None:
-            print(f"!! server exited ({srv.returncode}); last log lines:\n"
-                  + "".join(open(log, errors="replace").readlines()[-15:]), flush=True)
+            print(f"!! server exited ({srv.returncode}); from {log}:\n" + log_excerpt(log), flush=True)
             stop(srv)                             # its leftover workers may still hold the GPU/TPU
             crashes = [t for t in crashes if time.time() - t < 900] + [time.time()]
             if len(crashes) >= 2 and idx + 1 < len(attempts):   # same config keeps dying -> next one
