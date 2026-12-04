@@ -506,27 +506,30 @@ def speed_text(data, secs):
         return s
     u = data.get("usage") or {}                   # vLLM: totals only
     if u.get("completion_tokens"):
-        return (f"{u.get('prompt_tokens', 0)} prompt + {u['completion_tokens']} generated tokens in {secs:.1f} s"
-                " (first request, includes warm-up)")
+        return f"{u.get('prompt_tokens', 0)} prompt + {u['completion_tokens']} generated tokens in {secs:.1f} s"
     return None
 
 
 def self_test(proc, timeout=600):
-    """One real ~1.5k-token request before READY: some allocations (e.g. cuBLAS workspaces) only
-    happen on the first request, and a config that dies there should count as a failed load.
-    It also measures speed once, for the READY banner."""
+    """Two real ~1.5k-token requests before READY. Some allocations (e.g. cuBLAS workspaces) only
+    happen on the first request, and a config that dies there should count as a failed load. That
+    first request is also a slow warm-up, so the READY speed comes from the second one; its prompt
+    differs from the first, so the prompt cache can't skip any of it."""
     global SPEED
-    body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 128, "messages": [
-        {"role": "user", "content": "lorem ipsum " * 700 + "\nSummarize the text above in a few lines."}]}).encode()
-    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={
-        "Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
-    t0 = time.time()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
-    except Exception as e:
-        print(f"!! self-test request failed: {e}", flush=True)
-        return False
+    for word in ("lorem", "ipsum"):
+        body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 128, "messages": [
+            {"role": "user", "content": f"{word} " * 1400 + "\nSummarize the text above in a few lines."}]}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={
+            "Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.load(r)
+        except Exception as e:
+            print(f"!! self-test request failed: {e}", flush=True)
+            return False
+        if proc.poll() is not None:
+            return False
     SPEED = SPEED or speed_text(data, time.time() - t0)
     time.sleep(2)
     return proc.poll() is None
