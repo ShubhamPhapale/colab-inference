@@ -98,6 +98,32 @@ function _QwenPick {   # best server, or the first whose name contains $env:QWEN
     Write-Host "qwen: no server answered; trying $env:COLAB_QWEN_URL"
     [pscustomobject]@{ Context = $ctx; Name = 'public'; Url = $env:COLAB_QWEN_URL }
 }
+function _QwenPython {   # a real Python 3 (not the Microsoft Store shortcut), as Exe + Args
+    if (Get-Command py -ErrorAction SilentlyContinue) { return [pscustomobject]@{ Exe = 'py'; Args = @('-3') } }
+    $p = Get-Command python -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
+    if ($p) { return [pscustomobject]@{ Exe = $p.Source; Args = @() } }
+}
+function _QwenRoute {   # _QwenPick; for a tailnet server, also a relay for this launch (qwen-relay.py): the session
+                        # stays on that server and moves to another only if it stops answering. $env:QWEN_RELAY='0': direct.
+    $s = _QwenPick
+    $s | Add-Member -NotePropertyName RelayPid -NotePropertyValue $null -Force
+    $py = _QwenPython
+    if ($s.Name -notlike 'qwen-*' -or $env:QWEN_RELAY -eq '0' -or -not $py) { return $s }
+    $cfg = Join-Path $HOME '.config\colab-qwen'
+    $pf = Join-Path ([IO.Path]::GetTempPath()) "qwen-relay-$([guid]::NewGuid().ToString('N')).port"
+    $argv = $py.Args + @((Join-Path $cfg 'qwen-relay.py'), '--upstream', $s.Url, '--name', $s.Name, '--port-file', $pf, '--parent', $PID)
+    Start-Process -FilePath $py.Exe -ArgumentList ($argv | ForEach-Object { '"' + $_ + '"' }) -WindowStyle Hidden
+    for ($i = 0; $i -lt 50 -and -not (Test-Path $pf); $i++) { Start-Sleep -Milliseconds 100 }
+    if (Test-Path $pf) {
+        $port, $relayPid = (Get-Content $pf -Raw).Trim() -split '\s+'
+        Remove-Item $pf
+        $s.Url = "http://127.0.0.1:$port"; $s.RelayPid = [int]$relayPid
+    } else {
+        Write-Host "qwen: relay did not start (see $cfg\relay.log); connecting directly"
+    }
+    return $s
+}
+function _QwenDone($s) { if ($s.RelayPid) { Stop-Process -Id $s.RelayPid -ErrorAction SilentlyContinue } }
 function _QwenWithEnv($Vars, [scriptblock]$Run) {   # run with extra environment variables, then restore
     $saved = @{}
     foreach ($k in $Vars.Keys) {
@@ -108,7 +134,7 @@ function _QwenWithEnv($Vars, [scriptblock]$Run) {   # run with extra environment
 }
 function qctx { (_QwenPick 6>$null).Context }
 function qclaude {   # Claude Code on the best server; plain `claude` is unchanged
-    $s = _QwenPick
+    $s = _QwenRoute
     $vars = @{   # same settings as clients/claude-code.sh
         ANTHROPIC_BASE_URL             = $s.Url   # no /v1: Claude Code adds /v1/messages
         ANTHROPIC_AUTH_TOKEN           = $env:COLAB_QWEN_KEY
@@ -123,24 +149,28 @@ function qclaude {   # Claude Code on the best server; plain `claude` is unchang
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     }
     $a = $args
-    _QwenWithEnv $vars { claude --effort medium @a }   # a later `qclaude --effort xhigh` or /effort overrides it
+    try { _QwenWithEnv $vars { claude --effort medium @a } }   # a later `qclaude --effort xhigh` or /effort overrides it
+    finally { _QwenDone $s }
 }
 function qcodex {   # Codex on the best server; plain `codex` is unchanged
-    $s = _QwenPick
+    $s = _QwenRoute
     $compact = [int]($s.Context * 0.8)   # compact at 80% of this server: Codex's defaults are set for its own models
-    codex -p colab -c "model_providers.colab.base_url=$($s.Url)/v1" -c "model_context_window=$($s.Context)" -c "model_auto_compact_token_limit=$compact" @args
+    try { codex -p colab -c "model_providers.colab.base_url=$($s.Url)/v1" -c "model_context_window=$($s.Context)" -c "model_auto_compact_token_limit=$compact" @args }
+    finally { _QwenDone $s }
 }
 function qopencode {   # opencode on the best server; plain `opencode` is unchanged
-    $s = _QwenPick
+    $s = _QwenRoute
     $a = $args
     $vars = @{ OPENCODE_CONFIG = (Join-Path $HOME '.config\colab-qwen\opencode.jsonc'); COLAB_QWEN_URL = $s.Url; QWEN_CTX = $s.Context }
-    _QwenWithEnv $vars { opencode @a }
+    try { _QwenWithEnv $vars { opencode @a } } finally { _QwenDone $s }
 }
 function qpi {   # pi on the best server; plain `pi` is unchanged
-    $s = _QwenPick
+    $s = _QwenRoute
     $cfg = Join-Path $HOME '.config\colab-qwen'
-    node (Join-Path $cfg 'pi-models.mjs') (Join-Path $cfg 'pi.models.json') $s.Url $s.Context
-    if ($LASTEXITCODE -eq 0) { pi --model colab/qwen3.8-27b --thinking medium @args }
+    try {
+        node (Join-Path $cfg 'pi-models.mjs') (Join-Path $cfg 'pi.models.json') $s.Url $s.Context
+        if ($LASTEXITCODE -eq 0) { pi --model colab/qwen3.8-27b --thinking medium @args }
+    } finally { _QwenDone $s }
 }
 function qcheck {
     $list = qservers
@@ -173,7 +203,8 @@ foreach ($p in $Profiles) {
 #    Earlier versions of this setup replaced ~/.config/opencode/opencode.jsonc; move that copy aside.
 $Cfg = Join-Path $HOME '.config\colab-qwen'
 New-Item -ItemType Directory -Force -Path $Cfg | Out-Null
-Copy-Item (Join-Path $Here 'opencode.jsonc'), (Join-Path $Here 'pi.models.json'), (Join-Path $Here 'pi-models.mjs') $Cfg
+Copy-Item (Join-Path $Here 'opencode.jsonc'), (Join-Path $Here 'pi.models.json'), (Join-Path $Here 'pi-models.mjs'),
+    (Join-Path $Here 'qwen-relay.py') $Cfg
 $Ocg = Join-Path $HOME '.config\opencode\opencode.jsonc'
 if ((Test-Path $Ocg) -and ((Get-Content $Ocg -TotalCount 1) -match '^// (opencode config, written by clients/setup|Mac: (save as )?~/.config/opencode)')) {
     Move-Item $Ocg "$Ocg.bak.$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
@@ -213,3 +244,4 @@ Write-Host "  qcodex      # Codex on the best server (plain 'codex' unchanged)"
 Write-Host "  qpi         # pi on the best server (plain 'pi' unchanged)"
 Write-Host '  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it'
 Write-Host '  Each launch picks the best server that answers (largest context); $env:QWEN_SERVER=''tpu'' picks one.'
+Write-Host '  A launch on a tailnet server stays on it, and moves to another only if it stops answering (needs Python 3).'

@@ -41,7 +41,7 @@ export COLAB_QWEN_KEY='$KEY'
 export COLAB_QWEN_URL='$URL'
 ENV
 )
-for f in claude-code.sh opencode.jsonc pi.models.json pi-models.mjs; do cp "$HERE/$f" "$CFG/$f"; done
+for f in claude-code.sh opencode.jsonc pi.models.json pi-models.mjs qwen-relay.py; do cp "$HERE/$f" "$CFG/$f"; done
 
 # 2) shell shortcuts, in a marked block that a re-run replaces (the file is touched only if the block changed)
 RC="$HOME/.zshrc"; [ "$(basename "${SHELL:-}")" = bash ] && RC="$HOME/.bashrc"
@@ -65,25 +65,40 @@ qservers() {  # servers that answer, best (largest context) first: "<context> <u
             [ -n "$c" ] && echo "$c $rank $url $name" ) &
         done; wait; } | sort -k1,1nr -k2,2n | cut -d' ' -f1,3,4
 }
-_qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> QWEN_PICK_URL, QWEN_PICK_CTX
+_qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> QWEN_PICK_URL, QWEN_PICK_CTX, QWEN_PICK_NAME
   local line
   line=$(qservers | grep -F -- "${QWEN_SERVER:-}" | head -1)
   if [ -n "$line" ]; then
-    QWEN_PICK_CTX=${line%% *}; line=${line#* }; QWEN_PICK_URL=${line%% *}
-    echo "qwen: ${line#* } ($QWEN_PICK_URL), context $QWEN_PICK_CTX" >&2
+    QWEN_PICK_CTX=${line%% *}; line=${line#* }; QWEN_PICK_URL=${line%% *}; QWEN_PICK_NAME=${line#* }
+    echo "qwen: $QWEN_PICK_NAME ($QWEN_PICK_URL), context $QWEN_PICK_CTX" >&2
   else
-    QWEN_PICK_URL=$COLAB_QWEN_URL; QWEN_PICK_CTX=${QWEN_CTX:-49152}
+    QWEN_PICK_URL=$COLAB_QWEN_URL; QWEN_PICK_CTX=${QWEN_CTX:-49152}; QWEN_PICK_NAME=public
     echo "qwen: no server answered${QWEN_SERVER:+ matching '$QWEN_SERVER'}; trying $QWEN_PICK_URL" >&2
   fi
 }
+_qwen_route() {  # _qwen_pick; for a tailnet server, also a relay for this launch (qwen-relay.py): the session stays
+                 # on that server and moves to another only if it stops answering. QWEN_RELAY=0 connects directly.
+  _qwen_pick; QWEN_RELAY_PID=
+  case "$QWEN_PICK_NAME" in qwen-*) ;; *) return 0 ;; esac
+  [ "${QWEN_RELAY:-1}" != 0 ] && command -v python3 >/dev/null 2>&1 || return 0
+  local pf port pid i=0
+  pf=$(mktemp) || return 0
+  ( python3 ~/.config/colab-qwen/qwen-relay.py --upstream "$QWEN_PICK_URL" --name "$QWEN_PICK_NAME" \
+      --port-file "$pf" --parent $$ </dev/null >/dev/null 2>&1 & )
+  while [ ! -s "$pf" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  read -r port pid < "$pf"; rm -f "$pf"
+  if [ -n "$port" ]; then QWEN_RELAY_PID=$pid; QWEN_PICK_URL=http://127.0.0.1:$port
+  else echo "qwen: relay did not start (see ~/.config/colab-qwen/relay.log); connecting directly" >&2; fi
+}
+_qwen_done() { local rc=$?; [ -n "${QWEN_RELAY_PID:-}" ] && kill "$QWEN_RELAY_PID" 2>/dev/null; QWEN_RELAY_PID=; return $rc; }
 qctx()      { _qwen_pick 2>/dev/null; echo "$QWEN_PICK_CTX"; }
-qclaude()   { _qwen_pick; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
-                export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ) }
-qcodex()    { _qwen_pick; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX \
-                -c model_auto_compact_token_limit=$((QWEN_PICK_CTX * 8 / 10)) "$@"; }   # compact at 80% of this server: Codex's defaults are set for its own models
-qopencode() { _qwen_pick; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; }
-qpi()       { _qwen_pick; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
-                "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; }
+qclaude()   { _qwen_route; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
+                export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ); _qwen_done; }
+qcodex()    { _qwen_route; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX \
+                -c model_auto_compact_token_limit=$((QWEN_PICK_CTX * 8 / 10)) "$@"; _qwen_done; }   # compact at 80% of this server: Codex's defaults are set for its own models
+qopencode() { _qwen_route; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; _qwen_done; }
+qpi()       { _qwen_route; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
+                "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; _qwen_done; }
 qcheck()    {
   local list; list=$(qservers)
   [ -n "$list" ] || { echo "no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)"; return 1; }
@@ -142,3 +157,4 @@ echo "  qcodex      # Codex on the best server (plain 'codex' unchanged)"
 echo "  qpi         # pi on the best server (plain 'pi' unchanged)"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
 echo "  Each launch picks the best server that answers (largest context); QWEN_SERVER=tpu qclaude picks one."
+echo "  A launch on a tailnet server stays on it, and moves to another only if it stops answering (needs python3)."

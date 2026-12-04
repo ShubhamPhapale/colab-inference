@@ -179,6 +179,9 @@ Each notebook then joins as `qwen-<platform>-<gpu>`: `qwen-colab-t4`, `qwen-kagg
 - `qcheck` lists every server that answers, best first.
 - `qopencode`, `qclaude`, `qcodex` and `qpi` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
 - `QWEN_SERVER=tpu qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='tpu'`). `QWEN_SERVER=public` uses the ngrok URL.
+- If that server stops answering (its notebook stopped or the runtime ended), the session moves to the best other server without a restart. The request in flight when it died fails, and the client's automatic retry lands on the new server. The new server has none of the conversation cached, so its first reply takes longer while it reads the whole conversation.
+
+How the move works: when a shortcut picks a tailnet server, it starts a small relay for that launch ([`clients/qwen-relay.py`](clients/qwen-relay.py), Python standard library only) and points the client at it on `127.0.0.1`. The relay passes bytes through unchanged and only changes server when a new connection can't reach the current one; it stops when the client exits. It needs Python 3: built into Linux, part of the Xcode Command Line Tools on macOS (`xcode-select --install`), [python.org](https://www.python.org/downloads/) or `winget install Python.Python.3.12` on Windows. Without Python, or with `QWEN_RELAY=0`, the shortcuts connect straight to the server as before. Its log, one line per connection with the request, bytes each way, duration and which side closed, is `~/.config/colab-qwen/relay.log`.
 
 Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. The first server to start also holds your ngrok URL, for devices without Tailscale; the others get a Cloudflare URL, which you can ignore.
 
@@ -219,13 +222,14 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 | `Qwen3.8-27B-Colab-Server.ipynb` | Open → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
 | `templates/qwen3.8-27b.jinja` | Chat template both servers use: Qwen's, with the changes listed in its header |
-| `tests/` | pytest suite for the template and the script's pure functions |
+| `tests/` | pytest suite for the template, the script's pure functions and the relay |
 | `LICENSE` | MIT |
 | `clients/opencode.jsonc` | opencode provider config, passed per launch as `OPENCODE_CONFIG` |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
 | `clients/pi.models.json` | pi `colab` provider (model, thinking levels) |
 | `clients/pi-models.mjs` | Writes that provider into pi's `models.json` with the server's URL and context |
+| `clients/qwen-relay.py` | Per-launch relay: keeps a session on its tailnet server, moves it if that server dies |
 | `clients/setup.sh` | One-shot setup for all four clients, macOS and Linux |
 | `clients/setup.ps1` | The same for Windows (PowerShell) |
 
@@ -266,10 +270,11 @@ Drive writes in the background, so the last few seconds before a runtime is kill
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Check that `COLAB_QWEN_URL`, `COLAB_QWEN_KEY` and `QWEN_CTX` are set in the shell that runs it (`qopencode` sets them).
 - **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window` (and compacts at 80% of it), `qopencode` sets `QWEN_CTX` for opencode's `limit.context`, and `qpi` writes it into pi's model entry.
 - **Several servers: `qcheck` lists only `public`:** Tailscale isn't running or logged in on your computer, the notebook has no `TAILSCALE_AUTHKEY` secret (the banner then has no `tailnet` line), or the key expired. The notebook prints why it couldn't join; its log is `logs/tailscale.log`.
+- **`qwen: relay did not start`:** the shortcut connected straight to the server instead, so the session won't move if that server dies. The reason is at the end of `~/.config/colab-qwen/relay.log`. Usually Python 3 is missing.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.
 
 ## Development
-`pip install pytest jinja2 && pytest`: tests for the chat template and the script's pure functions.
+`pip install pytest jinja2 && pytest`: tests for the chat template, the script's pure functions and the relay.
 
 ## Credits
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) by the Qwen team (Apache-2.0). `templates/qwen3.8-27b.jinja` is derived from its chat template.
