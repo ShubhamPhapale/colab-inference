@@ -41,23 +41,42 @@ QUANT_LADDER = ["Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "IQ3_M", "IQ3_XS",
 CTX_STEPS = [131072, 98304, 65536, 49152, 40960, 32768, 24576, 16384]
 MIN_GOOD_CTX = 32768        # agentic coding (opencode's prompt + tools ~10k) needs at least this
 
-PLATFORM = ("colab" if "COLAB_RELEASE_TAG" in os.environ or Path("/content").exists() and
-            "KAGGLE_KERNEL_RUN_TYPE" not in os.environ else
-            "kaggle" if "KAGGLE_KERNEL_RUN_TYPE" in os.environ else "linux")
+# Kaggle first: its image is built on Colab's, so it also has /content and COLAB_RELEASE_TAG.
+PLATFORM = ("kaggle" if "KAGGLE_KERNEL_RUN_TYPE" in os.environ or "KAGGLE_URL_BASE" in os.environ
+            or Path("/kaggle/working").is_dir() else
+            "colab" if "COLAB_RELEASE_TAG" in os.environ or Path("/content").exists() else "linux")
+
+
+def _kaggle_secret(name):
+    from kaggle_secrets import UserSecretsClient
+    return UserSecretsClient().get_secret(name)
+
+
+def _colab_secret(name):
+    from google.colab import userdata
+    return userdata.get(name)
+
+
+_SECRETS = {}
 
 
 def secret(name):
+    """Env var, else the notebook's secret store (Kaggle's on Kaggle, else Colab's)."""
     if os.environ.get(name):
         return os.environ[name]
-    try:
-        if PLATFORM == "colab":
-            from google.colab import userdata
-            return userdata.get(name)
-        if PLATFORM == "kaggle":
-            from kaggle_secrets import UserSecretsClient
-            return UserSecretsClient().get_secret(name)
-    except Exception:
-        return None
+    if name not in _SECRETS:
+        # Never ask Colab's store on Kaggle: off Colab its request can wait forever for a reply.
+        order = [_kaggle_secret] if PLATFORM == "kaggle" else [_colab_secret, _kaggle_secret]
+        val = None
+        for get in order:
+            try:
+                val = get(name)
+            except Exception:
+                continue
+            if val:
+                break
+        _SECRETS[name] = (val or "").strip() or None
+    return _SECRETS[name]
 
 
 def sh(cmd, **kw):
@@ -293,7 +312,7 @@ def start_tunnel():
               "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
     else:
         missing = [n for n, v in (("NGROK_AUTHTOKEN", tok), ("NGROK_DOMAIN", dom)) if not v]
-        print(f"!! {' and '.join(missing)} not found (secret missing, or its 'Notebook access' is off)"
+        print(f"!! {' and '.join(missing)} not found (" + ("Kaggle: Add-ons > Secrets, tick 'Attached' for each" if PLATFORM == "kaggle" else "secret missing, or its 'Notebook access' is off") + ")"
               " -> Cloudflare quick tunnel: its URL changes every run", flush=True)
     install_tunnel_bin("cloudflared")
     open(log_path, "w").close()
