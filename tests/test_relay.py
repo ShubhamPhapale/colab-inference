@@ -4,6 +4,7 @@ Run: pip install pytest && pytest
 """
 import asyncio
 import importlib.util
+import os
 import socket
 from pathlib import Path
 
@@ -63,7 +64,7 @@ def test_passes_bytes_through_and_logs_the_request(log_in_tmp):
         srv.close()
     asyncio.run(run())
     line = log_in_tmp.read_text()
-    assert "qwen-a: POST /v1/chat/completions HTTP/1.1" in line and "closed by server" in line
+    assert "qwen-a :" in line and ": POST /v1/chat/completions HTTP/1.1" in line and "closed by server" in line
 
 
 def test_moves_to_another_server_when_its_own_is_gone(log_in_tmp):
@@ -99,3 +100,15 @@ def test_tailnet_servers_lists_online_qwen_machines(monkeypatch):
                                              ("qwen-kaggle-tpu", "http://100.1.1.4:8091")]
     monkeypatch.setenv("QWEN_SERVER", "tpu")
     assert relay.tailnet_servers(status) == [("qwen-kaggle-tpu", "http://100.1.1.4:8091")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows doesn't allow setting the segment size")
+def test_connections_to_the_server_use_small_segments():
+    async def run():
+        srv, url = await fake_server(b"")
+        _, w = await relay.Relay(url, "qwen-a")._open(url)
+        mss = w.get_extra_info("socket").getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+        w.close()
+        srv.close()
+        return mss
+    assert asyncio.run(run()) == relay.MSS

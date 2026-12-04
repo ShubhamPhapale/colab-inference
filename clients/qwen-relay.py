@@ -15,13 +15,20 @@ dies still fails; the client's retry goes to the new server.
 One line per connection goes to ~/.config/colab-qwen/relay.log: first request line, bytes each
 way, duration, and which side closed. Python 3.8+, standard library only.
 """
-import argparse, asyncio, json, os, re, shutil, signal, subprocess, time, traceback, urllib.request
+import argparse, asyncio, json, os, re, shutil, signal, socket, subprocess, time, traceback, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CONNECT_TIMEOUT = 8                   # seconds before a server counts as not answering
+# Largest TCP segment sent to a server. Tailscale's packets are up to 1280 bytes, and on some links
+# (phone hotspots, mobile networks) full-size packets are dropped for minutes at a time while small
+# ones get through. A request then never fully arrives: the server only gets the connection setup,
+# closes it 5 s later, and the client sees "other side closed" with no reply. 1000 B segments stay
+# well under that limit, for a few more packets per request. 0 leaves it to the system; Windows
+# doesn't allow setting it.
+MSS = int(os.environ.get("QWEN_RELAY_MSS", "1000"))
 LOG = Path.home() / ".config" / "colab-qwen" / "relay.log"
 LOG_MAX_BYTES = 5 << 20
 
@@ -115,7 +122,13 @@ class Relay:
 
     async def _open(self, url):
         host, port = host_port(url)
-        return await asyncio.wait_for(asyncio.open_connection(host, port), CONNECT_TIMEOUT)
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), CONNECT_TIMEOUT)
+        if MSS:
+            try:     # after connecting: macOS refuses it before
+                writer.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, MSS)
+            except (AttributeError, OSError):
+                pass
+        return reader, writer
 
     async def connect(self):
         """A connection to the current server, moving to another one if it doesn't answer."""
@@ -146,7 +159,7 @@ class Relay:
             client_w.close()
             return
         server_r, server_w = up
-        name = self.name
+        name = f"{self.name} :{server_w.get_extra_info('sockname')[1]}"   # the port the server's logs show for us
         sent, got = {"bytes": 0, "head": ""}, {"bytes": 0, "head": ""}
         to_server = asyncio.ensure_future(pipe(client_r, server_w, sent))
         to_client = asyncio.ensure_future(pipe(server_r, client_w, got))
@@ -192,7 +205,7 @@ async def serve(args):
     tmp = Path(args.port_file + ".tmp")
     tmp.write_text(f"{port} {os.getpid()}\n")
     os.replace(tmp, args.port_file)                         # the shortcut never reads a half-written file
-    log(f"listening on 127.0.0.1:{port} for {args.name} ({args.upstream})")
+    log(f"listening on 127.0.0.1:{port} for {args.name} ({args.upstream}), segments up to {MSS or 'system'} B")
     while not args.parent or alive(args.parent):            # the shortcut stops us; this covers a closed terminal
         await asyncio.sleep(5)
     log("the shell that started this relay is gone; exiting")
