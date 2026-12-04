@@ -569,16 +569,22 @@ def serve(start, attempts, p, log, timeout=900):
         raise SystemExit(f"tunnel failed; see {LOG_DIR/'tunnel.log'}")
     banner(url, attempts[idx], p)
 
-    misses = 0
+    misses, crashes = 0, []
     while True:                                   # supervise forever
         time.sleep(30)
         if srv.poll() is not None:
-            print(f"!! server exited ({srv.returncode}); restarting", flush=True)
+            print(f"!! server exited ({srv.returncode}); last log lines:\n"
+                  + "".join(open(log, errors="replace").readlines()[-15:]), flush=True)
             stop(srv)                             # its leftover workers may still hold the GPU/TPU
+            crashes = [t for t in crashes if time.time() - t < 900] + [time.time()]
+            if len(crashes) >= 2 and idx + 1 < len(attempts):   # same config keeps dying -> next one
+                idx, crashes = idx + 1, []
+                print(f"!! crashed twice in 15 min; switching to {attempts[idx]}", flush=True)
             srv = start(attempts[idx])
-            if not wait_healthy(srv, timeout) and idx + 1 < len(attempts):
+            while not wait_healthy(srv, timeout) and idx + 1 < len(attempts):
                 stop(srv); idx += 1
-                srv = start(attempts[idx]); wait_healthy(srv, timeout)
+                srv = start(attempts[idx])
+            banner(url, attempts[idx], p)
         misses = 0 if public_ok(url) else misses + 1
         if tun.poll() is not None or misses >= 3:
             print("!! tunnel down; restarting", flush=True)
