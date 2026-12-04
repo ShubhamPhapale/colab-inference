@@ -131,7 +131,8 @@ function qclaude {   # Claude Code on the best server; plain `claude` is unchang
 }
 function qcodex {   # Codex on the best server; plain `codex` is unchanged
     $s = _QwenPick
-    codex -p colab -c "model_providers.colab.base_url=$($s.Url)/v1" -c "model_context_window=$($s.Context)" @args
+    $compact = [int]($s.Context * 0.8)   # compact at 80% of this server: Codex's defaults are set for its own models
+    codex -p colab -c "model_providers.colab.base_url=$($s.Url)/v1" -c "model_context_window=$($s.Context)" -c "model_auto_compact_token_limit=$compact" @args
 }
 function qopencode {   # opencode on the best server; plain `opencode` uses your ngrok URL
     $s = _QwenPick

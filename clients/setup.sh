@@ -85,7 +85,8 @@ _qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> 
 qctx()      { _qwen_pick 2>/dev/null; echo "$QWEN_PICK_CTX"; }
 qclaude()   { _qwen_pick; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
                 export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ) }
-qcodex()    { _qwen_pick; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX "$@"; }
+qcodex()    { _qwen_pick; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX \
+                -c model_auto_compact_token_limit=$((QWEN_PICK_CTX * 8 / 10)) "$@"; }   # compact at 80% of this server: Codex's defaults are set for its own models
 qopencode() { _qwen_pick; COLAB_QWEN_URL=$QWEN_PICK_URL opencode "$@"; }
 qpi()       { _qwen_pick; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
                 "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; }
