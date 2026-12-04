@@ -2,7 +2,7 @@
 # One-shot macOS/Linux setup for the Colab/Kaggle Qwen3.8-27B server (Windows: setup.ps1).
 #   bash ~/colab-inference/clients/setup.sh
 #   QWEN_URL=your-name.ngrok-free.app QWEN_KEY=... bash setup.sh     (non-interactive)
-# Sets up opencode, Claude Code (qclaude) and Codex (qcodex). Safe to re-run: press Enter to keep
+# Sets up opencode, Claude Code (qclaude), Codex (qcodex) and pi (qpi). Safe to re-run: press Enter to keep
 # the current URL/key; shortcuts and configs are refreshed, replaced configs are backed up.
 #
 # The server URL lives in ONE place, ~/.config/colab-qwen/env, and every client reads it from there.
@@ -40,7 +40,7 @@ export COLAB_QWEN_KEY='$KEY'
 export COLAB_QWEN_URL='$URL'
 ENV
 )
-cp "$HERE/claude-code.sh" "$CFG/claude-code.sh"
+cp "$HERE/claude-code.sh" "$HERE/pi.models.json" "$HERE/pi-models.mjs" "$CFG/"
 
 # 2) shell shortcuts: replace any previous colab-inference block, so re-runs pick up fixes
 RC="$HOME/.zshrc"; [ "$(basename "${SHELL:-}")" = bash ] && RC="$HOME/.bashrc"
@@ -87,6 +87,8 @@ qclaude()   { _qwen_pick; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/col
                 export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ) }
 qcodex()    { _qwen_pick; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX "$@"; }
 qopencode() { _qwen_pick; COLAB_QWEN_URL=$QWEN_PICK_URL opencode "$@"; }
+qpi()       { _qwen_pick; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
+                "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; }
 qcheck()    {
   local list; list=$(qservers)
   [ -n "$list" ] || { echo "no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)"; return 1; }
@@ -122,6 +124,15 @@ fi
 backup "$HOME/.codex/colab.config.toml"
 sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" "$HERE/codex-colab.config.toml" > "$HOME/.codex/colab.config.toml"
 
+# 5) pi: a "colab" provider in ~/.pi/agent/models.json (your other providers are kept).
+#    qpi rewrites it with the server it picks on every launch; this is the fallback for plain pi.
+if command -v node >/dev/null 2>&1; then
+  backup "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
+  node "$HERE/pi-models.mjs" "$HERE/pi.models.json" "$URL" "$CTX"
+else
+  echo "pi: Node.js not found, skipped (install pi, then re-run this script)"
+fi
+
 echo
 echo "Done. URL: $URL"
 echo "Open a new terminal (or: source $RC), then:"
@@ -129,5 +140,6 @@ echo "  qcheck      # lists the servers that answer, once a notebook says READY"
 echo "  qopencode   # opencode on the best server (plain 'opencode' uses your ngrok URL)"
 echo "  qclaude     # Claude Code on the best server (normal 'claude' unchanged)"
 echo "  qcodex      # Codex on the best server (normal 'codex' unchanged)"
+echo "  qpi         # pi on the best server (normal 'pi' unchanged)"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
 echo "  Each launch picks the best server that answers (largest context); QWEN_SERVER=tpu qclaude picks one."

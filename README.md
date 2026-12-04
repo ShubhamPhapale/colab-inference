@@ -60,7 +60,7 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 - Qwen's recommended sampling: temp 0.6, top_p 0.95, top_k 20.
 
 ### Thinking level
-Qwen3.8 has three levels: `low`, `medium` (default here) and `xhigh`. Both servers use [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja): Qwen's template, which also accepts other clients' names (`high`/`max` → `xhigh`, `minimal`/`none` → `low`) and extra system messages, so Claude Code and Codex work. All three clients start at `medium`; switching is per client, below. Set it per request with `reasoning_effort`, or change the server's default with `QWEN_REASONING` (GPU).
+Qwen3.8 has three levels: `low`, `medium` (default here) and `xhigh`. Both servers use [`templates/qwen3.8-27b.jinja`](templates/qwen3.8-27b.jinja): Qwen's template, which also accepts other clients' names (`high`/`max` → `xhigh`, `minimal`/`none` → `low`) and extra system messages, so Claude Code and Codex work. All four clients start at `medium`; switching is per client, below. Set it per request with `reasoning_effort`, or change the server's default with `QWEN_REASONING` (GPU).
 
 ## One-time setup (about 5 min)
 
@@ -83,8 +83,20 @@ Qwen3.8 has three levels: `low`, `medium` (default here) and `xhigh`. Both serve
 
 ## Use it from your computer
 
-### Fast path: one command sets up all three clients
-Install the clients you want ([opencode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex)), then:
+### Which client?
+Every request carries the client's own instructions and tool definitions. Measured with a one-line prompt on a T4 (49k context); installed skills and project files add more:
+
+| Client | Fixed prompt | Share of 49k | Notes |
+|---|---|---|---|
+| [pi](https://pi.dev) | 2.2k tokens | 4% | 4 tools; runs commands without asking for approval |
+| [Codex](https://github.com/openai/codex) | 7.3k | 15% | Thinking level set per launch |
+| [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | 11.9k | 24% | Most tools (sub-agents, web, plans) |
+| [opencode](https://opencode.ai) | 12.2k | 25% | Ctrl+T switches thinking level |
+
+On a T4 the lean clients compact less often and restart faster after compaction; on bigger GPUs (128k+) the difference matters little.
+
+### Fast path: one command sets up all four clients
+Install the clients you want ([opencode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), [pi](https://pi.dev)), then:
 
 macOS / Linux:
 ```bash
@@ -102,13 +114,15 @@ qcheck        # lists the servers that answer, once the notebook says READY
 qopencode     # opencode on your server (plain `opencode` also works with one server)
 qclaude       # Claude Code on your server (plain `claude` unchanged)
 qcodex        # Codex on your server (plain `codex` unchanged)
+qpi           # pi on your server (plain `pi` unchanged)
 qurl <url>    # the notebook printed a different URL? point every client at it
 ```
 What it does:
 - Stores the key and URL in one place that every client reads: `~/.config/colab-qwen/env` (readable only by you, loaded from `~/.zshrc` or `~/.bashrc`), or on Windows your user environment variables `COLAB_QWEN_URL` and `COLAB_QWEN_KEY`.
 - Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
 - Adds a `colab` profile to Codex in its own file, `~/.codex/colab.config.toml`, so your default Codex model stays the default.
-- Adds the `qopencode`, `qclaude`, `qcodex`, `qcheck`, `qservers`, `qurl` and `qctx` shortcuts (on Windows, to your PowerShell profile). Each launch asks the server for its context size, so moving to a bigger GPU needs no changes on your computer.
+- Adds a `colab` provider to pi's `~/.pi/agent/models.json`, keeping your other providers.
+- Adds the `qopencode`, `qclaude`, `qcodex`, `qpi`, `qcheck`, `qservers`, `qurl` and `qctx` shortcuts (on Windows, to your PowerShell profile). Each launch asks the server for its context size, so moving to a bigger GPU needs no changes on your computer.
 - Windows: if PowerShell blocks profile scripts, the script prints the one command that allows them.
 
 Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup.sh` (Windows: set `$env:QWEN_URL` and `$env:QWEN_KEY` first).
@@ -130,12 +144,20 @@ Thinking level: **Ctrl+T** cycles the `low` / `medium` / `xhigh` variants in the
 echo 'qclaude() { ( source ~/colab-inference/clients/claude-code.sh && claude "$@" ) }' >> ~/.zshrc && source ~/.zshrc
 qclaude
 ```
-Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with opencode. `qclaude` asks the server for its context size and sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to it, so Claude Code knows the real window. Without it, Claude Code assumes 1M tokens and never compacts. Set `QWEN_CTX` if your banner shows a different context.
+Claude Code's own system prompt and tools take a big chunk of the 48k context, so expect more frequent auto-compaction than with the other clients. The script also sets `CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192`: Claude Code holds back room for compaction based on it, and its 32k default left only 6.7k of a T4's context usable (`/context` shows the split). `qclaude` asks the server for its context size and sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to it, so Claude Code knows the real window. Without it, Claude Code assumes 1M tokens and never compacts. Set `QWEN_CTX` if your banner shows a different context.
 Thinking level: `qclaude` starts at `medium`; change it in the session with `/effort`, or start with `qclaude --effort xhigh`. Claude Code's `high`/`max` map to Qwen's `xhigh`.
 
 ### Codex
 Copy `clients/codex-colab.config.toml` to `~/.codex/colab.config.toml` and set your domain in it. Then run `codex -p colab -c model_context_window=49152`. It uses the Responses API. Current Codex reads profiles from `<name>.config.toml`, and it refuses to start if `config.toml` still contains a `[profiles.colab]` table, so remove that table if an older setup added it.
 Thinking level: the profile sets `medium`; pick another per launch with `qcodex -c model_reasoning_effort=xhigh` (or `medium`). Codex's `/model` menu only lists its own models, so it can't switch Qwen's level there.
+
+### pi
+```bash
+node ~/colab-inference/clients/pi-models.mjs ~/colab-inference/clients/pi.models.json "$COLAB_QWEN_URL" 49152
+pi --model colab/qwen3.8-27b
+```
+The first line writes the `colab` provider from `clients/pi.models.json` into `~/.pi/agent/models.json` with your URL and context size; `qpi` repeats it on every launch for the server it picks.
+Thinking level: `qpi` starts at `medium`; change it in the session with `/thinking`, or start with `qpi --thinking xhigh`. Only Qwen's three levels are offered. pi does not ask before running commands, so use it in projects you trust.
 
 ### Anything else
 Any OpenAI- or Anthropic-compatible client works:
@@ -155,7 +177,7 @@ One-time setup:
 
 Each notebook then joins as `qwen-<platform>-<gpu>`: `qwen-colab-t4`, `qwen-kaggle-2xt4`, `qwen-kaggle-tpu` (choose your own with `QWEN_NAME`). On your computer:
 - `qcheck` lists every server that answers, best first.
-- `qopencode`, `qclaude` and `qcodex` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
+- `qopencode`, `qclaude`, `qcodex` and `qpi` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
 - `QWEN_SERVER=tpu qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='tpu'`). `QWEN_SERVER=public` uses the ngrok URL.
 
 Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. The first server to start also holds your ngrok URL, for devices without Tailscale; the others get a Cloudflare URL, which you can ignore.
@@ -201,7 +223,9 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 | `clients/opencode.jsonc` | opencode provider config |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
-| `clients/setup.sh` | One-shot setup for all three clients, macOS and Linux |
+| `clients/pi.models.json` | pi `colab` provider (model, thinking levels) |
+| `clients/pi-models.mjs` | Writes that provider into pi's `models.json` with the server's URL and context |
+| `clients/setup.sh` | One-shot setup for all four clients, macOS and Linux |
 | `clients/setup.ps1` | The same for Windows (PowerShell) |
 
 ## Troubleshooting

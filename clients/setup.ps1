@@ -1,7 +1,7 @@
 # One-shot Windows setup for the Colab/Kaggle Qwen3.8-27B server (macOS/Linux: setup.sh).
 #   powershell -ExecutionPolicy Bypass -File $HOME\colab-inference\clients\setup.ps1
 #   $env:QWEN_URL='your-name.ngrok-free.app'; $env:QWEN_KEY='...'; powershell -ExecutionPolicy Bypass -File setup.ps1
-# Sets up opencode, Claude Code (qclaude) and Codex (qcodex). Safe to re-run: press Enter to keep
+# Sets up opencode, Claude Code (qclaude), Codex (qcodex) and pi (qpi). Safe to re-run: press Enter to keep
 # the current URL/key; shortcuts and configs are refreshed, replaced configs are backed up.
 #
 # The server URL and key live in your user environment variables COLAB_QWEN_URL and COLAB_QWEN_KEY,
@@ -122,6 +122,7 @@ function qclaude {   # Claude Code on the best server; plain `claude` is unchang
         ANTHROPIC_DEFAULT_HAIKU_MODEL  = 'qwen3.8-27b'
         CLAUDE_CODE_SUBAGENT_MODEL     = 'qwen3.8-27b'
         CLAUDE_CODE_MAX_CONTEXT_TOKENS = $s.Context   # without it Claude Code assumes 1M and never auto-compacts
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS  = '8192'       # replies up to 8k; also sets the compaction buffer (see /context)
         API_TIMEOUT_MS                 = '900000'     # long prompts take a while on a T4
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     }
@@ -136,6 +137,12 @@ function qopencode {   # opencode on the best server; plain `opencode` uses your
     $s = _QwenPick
     $a = $args
     _QwenWithEnv @{ COLAB_QWEN_URL = $s.Url } { opencode @a }
+}
+function qpi {   # pi on the best server; plain `pi` is unchanged
+    $s = _QwenPick
+    $cfg = Join-Path $HOME '.config\colab-qwen'
+    node (Join-Path $cfg 'pi-models.mjs') (Join-Path $cfg 'pi.models.json') $s.Url $s.Context
+    if ($LASTEXITCODE -eq 0) { pi --model colab/qwen3.8-27b --thinking medium @args }
 }
 function qcheck {
     $list = qservers
@@ -181,6 +188,19 @@ $text = [regex]::Replace([IO.File]::ReadAllText((Join-Path $Here 'codex-colab.co
     '(?m)^base_url = .*$', "base_url = `"$Url/v1`" # colab-inference")
 Write-Utf8 $Cx $text
 
+# 5) pi: a "colab" provider in ~/.pi/agent/models.json (your other providers are kept).
+#    qpi rewrites it with the server it picks on every launch; this is the fallback for plain pi.
+$Cfg = Join-Path $HOME '.config\colab-qwen'
+New-Item -ItemType Directory -Force -Path $Cfg | Out-Null
+Copy-Item (Join-Path $Here 'pi.models.json'), (Join-Path $Here 'pi-models.mjs') $Cfg
+if (Get-Command node -ErrorAction SilentlyContinue) {
+    $PiDir = if ($env:PI_CODING_AGENT_DIR) { $env:PI_CODING_AGENT_DIR } else { Join-Path $HOME '.pi\agent' }
+    Backup (Join-Path $PiDir 'models.json')
+    node (Join-Path $Here 'pi-models.mjs') (Join-Path $Here 'pi.models.json') $Url $Ctx
+} else {
+    Write-Host 'pi: Node.js not found, skipped (install pi, then re-run this script)'
+}
+
 Write-Host ''
 Write-Host "Done. URL: $Url"
 if ((Get-ExecutionPolicy) -in @('Restricted', 'AllSigned')) {
@@ -192,5 +212,6 @@ Write-Host '  qcheck      # lists the servers that answer, once a notebook says 
 Write-Host "  qopencode   # opencode on the best server (plain 'opencode' uses your ngrok URL)"
 Write-Host "  qclaude     # Claude Code on the best server (normal 'claude' unchanged)"
 Write-Host "  qcodex      # Codex on the best server (normal 'codex' unchanged)"
+Write-Host "  qpi         # pi on the best server (normal 'pi' unchanged)"
 Write-Host '  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it'
 Write-Host '  Each launch picks the best server that answers (largest context); $env:QWEN_SERVER=''tpu'' picks one.'

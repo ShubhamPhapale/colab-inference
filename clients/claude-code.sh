@@ -13,5 +13,7 @@ export ANTHROPIC_DEFAULT_HAIKU_MODEL="qwen3.8-27b"
 export CLAUDE_CODE_SUBAGENT_MODEL="qwen3.8-27b"
 export CLAUDE_CODE_MAX_CONTEXT_TOKENS="${QWEN_CTX:-49152}"   # qclaude sets QWEN_CTX from the server (qctx); without
                                                        # it Claude Code assumes 1M and never auto-compacts
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192              # replies up to 8k; it also sets the compaction buffer
+                                                       # (default 32k left 6.7k usable of 49k; see /context)
 export API_TIMEOUT_MS=900000                      # long prompts take a while on a T4
 export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
