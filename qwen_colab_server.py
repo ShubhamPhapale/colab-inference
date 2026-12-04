@@ -12,8 +12,11 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
   QWEN_API_KEY     your API key (openssl rand -hex 32)   - required for a stable key
   NGROK_AUTHTOKEN  ngrok authtoken                        - for a stable URL
   NGROK_DOMAIN     your free ngrok static domain          - for a stable URL
+  TAILSCALE_AUTHKEY optional: join your Tailscale network as qwen-<platform>-<gpu>, so clients
+                   can find and pick among several running servers (see README)
   HF_TOKEN         optional
 Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
+                                    QWEN_NAME=my-t4 (tailnet name: qwen-my-t4)
 """
 
 import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, time, urllib.request
@@ -32,6 +35,7 @@ PORT        = 8091                                     # 8080 is taken by Colab 
 LLAMA_TAG   = "b12966"
 REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
 TEMPLATE    = "templates/qwen3.8-27b.jinja"                # chat template both servers use
+NAME        = os.environ.get("QWEN_NAME", "")               # tailnet name qwen-<NAME>; default <platform>-<gpu>
 
 # ----------------------------- GPU memory model ----------------------------
 # Qwen3.8-27B architecture (config.json): 16 of 64 layers are full attention, 4 KV heads x 256 dim;
@@ -413,6 +417,63 @@ def tpu_server_cmd(ver, model, ctx, tmpl):
     return cmd
 
 
+# ----------------------------- tailnet (optional) ---------------------------
+# With a TAILSCALE_AUTHKEY secret the server also joins your Tailscale network as qwen-<name>.
+# Clients then list every running server and pick the best one when they start (README: several
+# servers). Userspace mode needs no root or TUN device: tailscaled forwards incoming tailnet
+# connections to 127.0.0.1:<port>. State lives in memory, so the node is ephemeral and Tailscale
+# removes it soon after the notebook stops.
+
+def node_name(hardware):
+    """qwen-<platform>-<hardware>, e.g. qwen-colab-t4, qwen-kaggle-2xt4, qwen-kaggle-tpu."""
+    name = NAME or f"{PLATFORM}-{hardware}"
+    return "qwen-" + re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+
+
+def gpu_label(g):
+    model = (re.findall(r"[A-Z]+\d+[A-Z]*", g[0]["name"]) or ["gpu"])[0].lower()   # "Tesla T4" -> t4
+    return model if len(g) == 1 else f"{len(g)}x{model}"
+
+
+def install_tailscale():
+    d = ROOT / "bin/tailscale"
+    if not (d / "tailscaled").exists():
+        with urllib.request.urlopen("https://pkgs.tailscale.com/stable/?mode=json", timeout=30) as r:
+            tarball = json.load(r)["Tarballs"]["amd64"]
+        fetch(f"https://pkgs.tailscale.com/stable/{tarball}", ROOT / "bin/tailscale.tgz")
+        with tarfile.open(ROOT / "bin/tailscale.tgz") as t:
+            t.extractall(ROOT / "bin", filter="data")
+        (ROOT / "bin" / tarball.removesuffix(".tgz")).rename(d)
+    return d
+
+
+def start_tailnet(name):
+    """Join the tailnet as `name`. Returns (tailscaled process, http://<tailnet ip>:<port>), or
+    (None, None) when there is no TAILSCALE_AUTHKEY secret or joining fails."""
+    key = secret("TAILSCALE_AUTHKEY")
+    if not key:
+        return None, None
+    d, sock, log = install_tailscale(), ROOT / "tailscaled.sock", LOG_DIR / "tailscale.log"
+    keyfile = ROOT / "tailscale.key"                 # passed as file: so it never shows in `ps`
+    keyfile.write_text(key); keyfile.chmod(0o600)
+    proc = subprocess.Popen([d / "tailscaled", "--tun=userspace-networking", "--state=mem:",
+                             f"--statedir={ROOT / 'tailscale'}", f"--socket={sock}"],
+                            stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+    cli = [d / "tailscale", f"--socket={sock}"]
+    try:
+        subprocess.run(cli + ["up", f"--auth-key=file:{keyfile}", f"--hostname={name}", "--timeout=90s"],
+                       check=True, capture_output=True, text=True, timeout=120)
+        ip = subprocess.run(cli + ["ip", "-4"], check=True, capture_output=True, text=True).stdout.split()[0]
+        return proc, f"http://{ip}:{PORT}"
+    except (subprocess.SubprocessError, IndexError) as e:
+        print(f"!! could not join the tailnet ({getattr(e, 'stderr', '') or e}); public URL only."
+              f" Log: {log}", flush=True)
+        stop(proc)
+        return None, None
+    finally:
+        keyfile.unlink(missing_ok=True)
+
+
 # ----------------------------- supervisor ----------------------------------
 
 def wait_healthy(proc, timeout=900):
@@ -551,9 +612,11 @@ def public_ok(url):
 BANNER_SHOWN = False
 
 
-def banner(url, a, p):
+def banner(url, a, p, tailnet=None):
     print("\n" + "=" * 72)
     print(f"  READY   base URL : {url}/v1")
+    if tailnet:
+        print(f"          tailnet  : {tailnet}/v1   ({p['name']}; clients pick among servers by themselves)")
     print(f"          model    : {MODEL_ALIAS}  ({p['quant']})   context: {a['ctx']} tokens   MTP: {a['mtp']}")
     global BANNER_SHOWN
     if not BANNER_SHOWN:                             # first READY only, not tunnel re-banners
@@ -583,10 +646,11 @@ def serve(start, attempts, p, log, timeout=900):
     else:
         raise SystemExit(f"the server would not start with any config; see the log above ({log}).")
 
+    ts, tailnet = start_tailnet(p["name"])
     tun, url = start_tunnel()
     if not url:
         raise SystemExit(f"tunnel failed; see {LOG_DIR/'tunnel.log'}")
-    banner(url, attempts[idx], p)
+    banner(url, attempts[idx], p, tailnet)
 
     misses, crashes = 0, []
     while True:                                   # supervise forever
@@ -602,7 +666,10 @@ def serve(start, attempts, p, log, timeout=900):
             while not up(srv, timeout) and idx + 1 < len(attempts):
                 stop(srv); idx += 1
                 srv = start(attempts[idx])
-            banner(url, attempts[idx], p)
+            banner(url, attempts[idx], p, tailnet)
+        if ts is not None and ts.poll() is not None:
+            print("!! tailscaled exited; rejoining the tailnet", flush=True)
+            ts, tailnet = start_tailnet(p["name"])
         misses = 0 if public_ok(url) else misses + 1
         if tun.poll() is not None or misses >= 3:
             print("!! tunnel down; restarting", flush=True)
@@ -610,7 +677,7 @@ def serve(start, attempts, p, log, timeout=900):
             tun, new_url = start_tunnel()
             if new_url and new_url != url:
                 url = new_url
-                banner(url, attempts[idx], p)
+                banner(url, attempts[idx], p, tailnet)
             misses = 0
 
 
@@ -619,6 +686,7 @@ def serve(start, attempts, p, log, timeout=900):
 def main_gpu():
     g = gpus()
     p = plan(g)
+    p["name"] = node_name(gpu_label(g))
     cc = min(x["cc"] for x in g)
     print(f">> {PLATFORM}: {len(g)}x {g[0]['name']} ({sum(x['vram'] for x in g)/1e9:.1f} GB, sm_{cc})"
           f"  ->  {p['quant']} ({p['size']/1e9:.1f} GB) @ {p['ctx']} ctx  [workdir {ROOT}]", flush=True)
@@ -674,12 +742,12 @@ def main_tpu():
 
     ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
     attempts = [dict(ver=v, ctx=c, mtp=False) for v in vers for c in ctxs]
-    serve(start, attempts, dict(quant="bf16"), log, timeout=5400)
+    serve(start, attempts, dict(quant="bf16", name=node_name("tpu")), log, timeout=5400)
 
 
 def main():
     killed = False
-    for pat in ("llama-server", "ngrok http", "cloudflared tunnel",       # clean up a previous run
+    for pat in ("llama-server", "ngrok http", "cloudflared tunnel", "tailscaled --tun",   # clean up a previous run
                 "vllm.entrypoints.openai.api_server", "VLLM::"):
         killed |= subprocess.run(["pkill", "-f", pat]).returncode == 0
     if killed:

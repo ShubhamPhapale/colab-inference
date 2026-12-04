@@ -53,55 +53,99 @@ foreach ($pair in @(@('COLAB_QWEN_URL', $Url), @('COLAB_QWEN_KEY', $Key))) {
 #    Any previous colab-inference block is replaced, so re-runs pick up fixes.
 $Block = @'
 # --- colab-inference (Qwen3.8-27B on Colab/Kaggle) ---
-function qctx {   # context size of the running server (it depends on the GPU) -> output; also syncs opencode's limit
-    $c = $null
+function _QwenTailscale {   # path of the Tailscale CLI, if installed
+    $c = Get-Command tailscale -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    $p = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    if (Test-Path $p) { return $p }
+}
+function _QwenContext($Url) {   # context size the server at $Url reports, or $null
     try {
-        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -Uri "$env:COLAB_QWEN_URL/v1/models" `
+        $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri "$Url/v1/models" `
             -Headers @{ Authorization = "Bearer $env:COLAB_QWEN_KEY"; 'ngrok-skip-browser-warning' = '1' }
         $m = [regex]::Match($r.Content, '"(n_ctx|max_model_len)":(\d+)')
-        if ($m.Success) { $c = $m.Groups[2].Value }
+        if ($m.Success) { return [int]$m.Groups[2].Value }
     } catch {}
-    $oc = Join-Path $HOME '.config\opencode\opencode.jsonc'
-    if ($c -and (Test-Path $oc)) {
-        $text = [regex]::Replace([IO.File]::ReadAllText($oc), '("context": )\d+', "`${1}$c")
-        [IO.File]::WriteAllText($oc, $text, (New-Object System.Text.UTF8Encoding $false))
-    }
-    if ($c) { $c } elseif ($env:QWEN_CTX) { $env:QWEN_CTX } else { '49152' }
 }
-function qclaude {   # Claude Code on your Qwen server; plain `claude` is unchanged
-    $ctx = qctx
-    $vars = @{
-        ANTHROPIC_BASE_URL             = $env:COLAB_QWEN_URL   # no /v1: Claude Code adds /v1/messages
+function qservers {   # servers that answer, best (largest context) first
+    $cands = @([pscustomobject]@{ Name = 'public'; Url = $env:COLAB_QWEN_URL; Rank = 1 })
+    $ts = _QwenTailscale
+    if ($ts) {
+        try {
+            $st = (& $ts status --json) | Out-String | ConvertFrom-Json
+            foreach ($peer in $st.Peer.PSObject.Properties.Value) {
+                $name = ($peer.DNSName -split '\.')[0]
+                if ($name -like 'qwen-*' -and $peer.Online) {
+                    $cands += [pscustomobject]@{ Name = $name; Url = "http://$($peer.TailscaleIPs[0]):8091"; Rank = 0 }
+                }
+            }
+        } catch {}
+    }
+    $found = foreach ($c in $cands) {
+        $ctx = _QwenContext $c.Url
+        if ($ctx) { [pscustomobject]@{ Context = $ctx; Name = $c.Name; Url = $c.Url; Rank = $c.Rank } }
+    }
+    $found | Sort-Object @{ Expression = 'Context'; Descending = $true }, Rank | Select-Object Context, Name, Url
+}
+function _QwenPick {   # best server, or the first whose name contains $env:QWEN_SERVER; syncs opencode's limit
+    $best = qservers | Where-Object { -not $env:QWEN_SERVER -or $_.Name -like "*$env:QWEN_SERVER*" } | Select-Object -First 1
+    if ($best) {
+        Write-Host "qwen: $($best.Name) ($($best.Url)), context $($best.Context)"
+        $oc = Join-Path $HOME '.config\opencode\opencode.jsonc'
+        if (Test-Path $oc) {   # opencode reads its context limit from its config
+            $text = [regex]::Replace([IO.File]::ReadAllText($oc), '("context": )\d+', "`${1}$($best.Context)")
+            [IO.File]::WriteAllText($oc, $text, (New-Object System.Text.UTF8Encoding $false))
+        }
+        return $best
+    }
+    $ctx = if ($env:QWEN_CTX) { [int]$env:QWEN_CTX } else { 49152 }
+    Write-Host "qwen: no server answered; trying $env:COLAB_QWEN_URL"
+    [pscustomobject]@{ Context = $ctx; Name = 'public'; Url = $env:COLAB_QWEN_URL }
+}
+function _QwenWithEnv($Vars, [scriptblock]$Run) {   # run with extra environment variables, then restore
+    $saved = @{}
+    foreach ($k in $Vars.Keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, [string]$Vars[$k], 'Process')
+    }
+    try { & $Run } finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
+}
+function qctx { (_QwenPick 6>$null).Context }
+function qclaude {   # Claude Code on the best server; plain `claude` is unchanged
+    $s = _QwenPick
+    $vars = @{   # same settings as clients/claude-code.sh
+        ANTHROPIC_BASE_URL             = $s.Url   # no /v1: Claude Code adds /v1/messages
         ANTHROPIC_AUTH_TOKEN           = $env:COLAB_QWEN_KEY
         ANTHROPIC_MODEL                = 'qwen3.8-27b'
         ANTHROPIC_DEFAULT_OPUS_MODEL   = 'qwen3.8-27b'
         ANTHROPIC_DEFAULT_SONNET_MODEL = 'qwen3.8-27b'
         ANTHROPIC_DEFAULT_HAIKU_MODEL  = 'qwen3.8-27b'
         CLAUDE_CODE_SUBAGENT_MODEL     = 'qwen3.8-27b'
-        CLAUDE_CODE_MAX_CONTEXT_TOKENS = "$ctx"   # without it Claude Code assumes 1M and never auto-compacts
-        API_TIMEOUT_MS                 = '900000' # long prompts take a while on a T4
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS = $s.Context   # without it Claude Code assumes 1M and never auto-compacts
+        API_TIMEOUT_MS                 = '900000'     # long prompts take a while on a T4
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
-    }   # same settings as clients/claude-code.sh
-    $saved = @{}
-    foreach ($k in $vars.Keys) {
-        $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-        [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process')
     }
-    try { claude --effort medium @args }   # a later `qclaude --effort xhigh` or /effort overrides it
-    finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') } }
+    $a = $args
+    _QwenWithEnv $vars { claude --effort medium @a }   # a later `qclaude --effort xhigh` or /effort overrides it
 }
-function qcodex {   # Codex on your Qwen server; plain `codex` is unchanged
-    $ctx = qctx
-    codex -p colab -c "model_providers.colab.base_url=$env:COLAB_QWEN_URL/v1" -c "model_context_window=$ctx" @args
+function qcodex {   # Codex on the best server; plain `codex` is unchanged
+    $s = _QwenPick
+    codex -p colab -c "model_providers.colab.base_url=$($s.Url)/v1" -c "model_context_window=$($s.Context)" @args
+}
+function qopencode {   # opencode on the best server; plain `opencode` uses your ngrok URL
+    $s = _QwenPick
+    $a = $args
+    _QwenWithEnv @{ COLAB_QWEN_URL = $s.Url } { opencode @a }
 }
 function qcheck {
-    try {
-        (Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Uri "$env:COLAB_QWEN_URL/v1/models" `
-            -Headers @{ Authorization = "Bearer $env:COLAB_QWEN_KEY"; 'ngrok-skip-browser-warning' = '1' }).Content
-    } catch { Write-Host $_.Exception.Message }
-    Write-Host "context: $(qctx) tokens (opencode limit synced)"
+    $list = qservers
+    if (-not $list) { Write-Host 'no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)'; return }
+    Write-Host 'servers, best first:'
+    $list | Format-Table -AutoSize | Out-String | Write-Host
+    $s = _QwenPick 6>$null
+    Write-Host "(opencode limit synced to $($s.Context))"
 }
-function qurl {   # qurl https://<new>.trycloudflare.com   -> point every client at a new server URL
+function qurl {   # qurl https://<new>.trycloudflare.com   -> point the public URL at a new server URL
     param([string]$Url)
     if (-not $Url) { return $env:COLAB_QWEN_URL }
     $u = $Url.Trim().TrimEnd('/')
@@ -144,9 +188,9 @@ if ((Get-ExecutionPolicy) -in @('Restricted', 'AllSigned')) {
     Write-Host '  Set-ExecutionPolicy -Scope CurrentUser RemoteSigned'
 }
 Write-Host 'Open a new terminal, then:'
-Write-Host '  qcheck      # should list qwen3.8-27b once the notebook says READY'
-Write-Host '  opencode    # model: colab/qwen3.8-27b'
-Write-Host "  qclaude     # Claude Code on your Qwen server (normal 'claude' unchanged)"
-Write-Host "  qcodex      # Codex on your Qwen server (normal 'codex' unchanged)"
+Write-Host '  qcheck      # lists the servers that answer, once a notebook says READY'
+Write-Host "  qopencode   # opencode on the best server (plain 'opencode' uses your ngrok URL)"
+Write-Host "  qclaude     # Claude Code on the best server (normal 'claude' unchanged)"
+Write-Host "  qcodex      # Codex on the best server (normal 'codex' unchanged)"
 Write-Host '  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it'
-Write-Host '  (context size is read from the server each time, so a bigger GPU needs no changes here)'
+Write-Host '  Each launch picks the best server that answers (largest context); $env:QWEN_SERVER=''tpu'' picks one.'

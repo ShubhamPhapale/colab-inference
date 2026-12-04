@@ -53,19 +53,47 @@ fi
 cat >> "$RC" <<'RCEOF'
 # --- colab-inference (Qwen3.8-27B on Colab/Kaggle) ---
 [ -f ~/.config/colab-qwen/env ] && source ~/.config/colab-qwen/env
-qctx()    {   # context size of the running server (it depends on the GPU) -> stdout; also syncs opencode's limit
-  source ~/.config/colab-qwen/env
-  local c oc=~/.config/opencode/opencode.jsonc
-  c=$(curl -s -m 8 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1" | grep -oE '"(n_ctx|max_model_len)":[0-9]+' | head -1 | cut -d: -f2)
-  if [ -n "$c" ] && [ -f "$oc" ]; then
-    sed -E "s/(\"context\": )[0-9]+/\1$c/" "$oc" > "$oc.tmp" && cat "$oc.tmp" > "$oc"; rm -f "$oc.tmp"
-  fi
-  echo "${c:-${QWEN_CTX:-49152}}"
+_qwen_tailscale() {   # Tailscale CLI, also inside the macOS app
+  if command -v tailscale >/dev/null 2>&1; then tailscale "$@"
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"
+  else return 1; fi
 }
-qclaude() { local c; c=$(qctx); ( export QWEN_CTX=$c; source ~/.config/colab-qwen/claude-code.sh && claude --effort medium "$@" ) }
-qcodex()  { local c; c=$(qctx); source ~/.config/colab-qwen/env; codex -p colab -c "model_providers.colab.base_url=\"$COLAB_QWEN_URL/v1\"" -c model_context_window=$c "$@"; }
-qcheck()  { source ~/.config/colab-qwen/env; curl -s -m 20 "$COLAB_QWEN_URL/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" -H "ngrok-skip-browser-warning: 1"; echo; echo "context: $(qctx) tokens (opencode limit synced)"; }
-qurl()    {   # qurl https://<new>.trycloudflare.com   -> point every client at a new server URL
+qservers() {  # servers that answer, best (largest context) first: "<context> <url> <name>"
+  source ~/.config/colab-qwen/env
+  { echo "1 $COLAB_QWEN_URL public"
+    _qwen_tailscale status 2>/dev/null | awk '$2 ~ /^qwen-/ && !/offline/ {print 0, "http://" $1 ":8091", $2}'
+  } | { while read -r rank url name; do
+          ( c=$(curl -s --connect-timeout 4 -m 10 "$url/v1/models" -H "Authorization: Bearer $COLAB_QWEN_KEY" \
+                  -H "ngrok-skip-browser-warning: 1" | grep -oE '"(n_ctx|max_model_len)":[0-9]+' | head -1 | cut -d: -f2)
+            [ -n "$c" ] && echo "$c $rank $url $name" ) &
+        done; wait; } | sort -k1,1nr -k2,2n | cut -d' ' -f1,3,4
+}
+_qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> QWEN_PICK_URL, QWEN_PICK_CTX
+  local line oc=~/.config/opencode/opencode.jsonc
+  line=$(qservers | grep -F -- "${QWEN_SERVER:-}" | head -1)
+  if [ -n "$line" ]; then
+    QWEN_PICK_CTX=${line%% *}; line=${line#* }; QWEN_PICK_URL=${line%% *}
+    echo "qwen: ${line#* } ($QWEN_PICK_URL), context $QWEN_PICK_CTX" >&2
+    if [ -f "$oc" ]; then   # opencode reads its context limit from its config
+      sed -E "s/(\"context\": )[0-9]+/\1$QWEN_PICK_CTX/" "$oc" > "$oc.tmp" && cat "$oc.tmp" > "$oc"; rm -f "$oc.tmp"
+    fi
+  else
+    QWEN_PICK_URL=$COLAB_QWEN_URL; QWEN_PICK_CTX=${QWEN_CTX:-49152}
+    echo "qwen: no server answered${QWEN_SERVER:+ matching '$QWEN_SERVER'}; trying $QWEN_PICK_URL" >&2
+  fi
+}
+qctx()      { _qwen_pick 2>/dev/null; echo "$QWEN_PICK_CTX"; }
+qclaude()   { _qwen_pick; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
+                export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ) }
+qcodex()    { _qwen_pick; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX "$@"; }
+qopencode() { _qwen_pick; COLAB_QWEN_URL=$QWEN_PICK_URL opencode "$@"; }
+qcheck()    {
+  local list; list=$(qservers)
+  [ -n "$list" ] || { echo "no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)"; return 1; }
+  echo "servers, best first:"; echo "$list" | awk '{printf "  %-24s context %-7s %s\n", $3, $1, $2}'
+  _qwen_pick 2>/dev/null; echo "(opencode limit synced to $QWEN_PICK_CTX)"
+}
+qurl()      {  # qurl https://<new>.trycloudflare.com   -> point the public URL at a new server URL
   [ -n "${1:-}" ] || { source ~/.config/colab-qwen/env; echo "$COLAB_QWEN_URL"; return; }
   local u="${1%/}"; u="${u%/v1}"; case "$u" in http*) ;; *) u="https://$u" ;; esac
   local f=~/.config/colab-qwen/env
@@ -97,9 +125,9 @@ sed "s#^base_url = .*#base_url = \"$URL/v1\" \# colab-inference#" "$HERE/codex-c
 echo
 echo "Done. URL: $URL"
 echo "Open a new terminal (or: source $RC), then:"
-echo "  qcheck      # should list qwen3.8-27b once the notebook says READY"
-echo "  opencode    # model: colab/qwen3.8-27b"
-echo "  qclaude     # Claude Code on your Qwen server (normal 'claude' unchanged)"
-echo "  qcodex      # Codex on your Qwen server (normal 'codex' unchanged)"
+echo "  qcheck      # lists the servers that answer, once a notebook says READY"
+echo "  qopencode   # opencode on the best server (plain 'opencode' uses your ngrok URL)"
+echo "  qclaude     # Claude Code on the best server (normal 'claude' unchanged)"
+echo "  qcodex      # Codex on the best server (normal 'codex' unchanged)"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
-echo "  (context size is read from the server each time, so a bigger GPU needs no changes here)"
+echo "  Each launch picks the best server that answers (largest context); QWEN_SERVER=tpu qclaude picks one."

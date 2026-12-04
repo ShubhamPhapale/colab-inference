@@ -1,4 +1,4 @@
-"""Pure functions of qwen_colab_server.py: GPU layer split, speed line, crash-log excerpt.
+"""Pure functions of qwen_colab_server.py: GPU layer split, speed line, crash-log excerpt, tailnet names.
 
 Run: pip install pytest && pytest
 """
@@ -69,3 +69,16 @@ def test_log_excerpt_without_errors_is_the_tail(tmp_path):
     log = tmp_path / "ok.log"
     log.write_text("".join(f"line {i}\n" for i in range(40)))
     assert server.log_excerpt(log, n=3) == "line 37\nline 38\nline 39\n"
+
+
+@pytest.mark.parametrize("names, label", [(["Tesla T4"], "t4"), (["Tesla T4", "Tesla T4"], "2xt4"),
+                                          (["NVIDIA A100-SXM4-40GB"], "a100"), (["NVIDIA L4"], "l4"),
+                                          (["Tesla P100-PCIE-16GB"], "p100")])
+def test_gpu_label(names, label):
+    assert server.gpu_label([dict(T4, name=n) for n in names]) == label
+
+
+def test_node_name_is_a_valid_tailnet_hostname():
+    name = server.node_name("2xt4")
+    assert name == f"qwen-{server.PLATFORM}-2xt4"
+    assert all(c.isalnum() or c == "-" for c in name) and name == name.lower()

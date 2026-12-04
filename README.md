@@ -74,6 +74,7 @@ Qwen3.8 has three levels: `low`, `medium` (default here) and `xhigh`. Both serve
    | `NGROK_AUTHTOKEN` | your ngrok authtoken |
    | `NGROK_DOMAIN` | e.g. `your-name.ngrok-free.app` |
    | `HF_TOKEN` | optional: faster Hugging Face downloads |
+   | `TAILSCALE_AUTHKEY` | optional: run several servers at once, see [Several servers](#several-servers-at-once-optional) |
 
    - **Colab:** 🔑 in the left sidebar. Turn on **Notebook access** for each secret.
    - **Kaggle:** Add-ons → Secrets. Also turn on Settings → Internet and set the Accelerator to **GPU T4 x2** (or **TPU VM v5e-8**, see above). For each secret, tick **Attached** for this notebook.
@@ -97,8 +98,8 @@ powershell -ExecutionPolicy Bypass -File $HOME\colab-inference\clients\setup.ps1
 ```
 Then open a new terminal:
 ```bash
-qcheck        # lists qwen3.8-27b once the notebook says READY
-opencode      # uses colab/qwen3.8-27b
+qcheck        # lists the servers that answer, once the notebook says READY
+qopencode     # opencode on your server (plain `opencode` also works with one server)
 qclaude       # Claude Code on your server (plain `claude` unchanged)
 qcodex        # Codex on your server (plain `codex` unchanged)
 qurl <url>    # the notebook printed a different URL? point every client at it
@@ -107,7 +108,7 @@ What it does:
 - Stores the key and URL in one place that every client reads: `~/.config/colab-qwen/env` (readable only by you, loaded from `~/.zshrc` or `~/.bashrc`), or on Windows your user environment variables `COLAB_QWEN_URL` and `COLAB_QWEN_KEY`.
 - Writes the opencode config. Your old one is backed up, and Qwen becomes opencode's default model.
 - Adds a `colab` profile to Codex in its own file, `~/.codex/colab.config.toml`, so your default Codex model stays the default.
-- Adds the `qclaude`, `qcodex`, `qcheck`, `qurl` and `qctx` shortcuts (on Windows, to your PowerShell profile). The context size is read from the server each time, so moving to a bigger GPU needs no changes on your computer.
+- Adds the `qopencode`, `qclaude`, `qcodex`, `qcheck`, `qservers`, `qurl` and `qctx` shortcuts (on Windows, to your PowerShell profile). Each launch asks the server for its context size, so moving to a bigger GPU needs no changes on your computer.
 - Windows: if PowerShell blocks profile scripts, the script prints the one command that allows them.
 
 Re-run it any time to change the key or domain. Press Enter to keep the current value. Re-running also refreshes the shortcuts and configs, and backs up the files it replaces. Non-interactive: `QWEN_URL=... QWEN_KEY=... bash setup.sh` (Windows: set `$env:QWEN_URL` and `$env:QWEN_KEY` first).
@@ -143,6 +144,21 @@ Any OpenAI- or Anthropic-compatible client works:
 - API key `$COLAB_QWEN_KEY`
 
 Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $COLAB_QWEN_KEY"`
+
+## Several servers at once (optional)
+Run the notebook on Colab and on Kaggle (GPU or TPU) at the same time, and every client launch picks the best server that's up. Free ngrok has one URL, so only one server can hold it; the others join your private [Tailscale](https://tailscale.com) network instead, which is free for personal use.
+
+One-time setup:
+1. Create a free Tailscale account, install Tailscale on your computer and log in.
+2. In the Tailscale admin console: **Settings → Keys → Generate auth key**, with **Reusable** and **Ephemeral** on (also **Pre-approved** if you turned on device approval). Keys last at most 90 days; then generate a new one.
+3. Add it as the `TAILSCALE_AUTHKEY` secret in Colab and in Kaggle.
+
+Each notebook then joins as `qwen-<platform>-<gpu>`: `qwen-colab-t4`, `qwen-kaggle-2xt4`, `qwen-kaggle-tpu` (choose your own with `QWEN_NAME`). On your computer:
+- `qcheck` lists every server that answers, best first.
+- `qopencode`, `qclaude` and `qcodex` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
+- `QWEN_SERVER=tpu qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='tpu'`). `QWEN_SERVER=public` uses the ngrok URL.
+
+Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. One server can still hold your ngrok URL for devices without Tailscale.
 
 ## Daily use
 1. Open the notebook (badge above) → **Runtime → Run all**.
@@ -200,6 +216,7 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 - **Codex: `--profile colab cannot be used while ... config.toml contains legacy ... [profiles.colab]`:** re-run `setup.sh`. It moves the profile into `~/.codex/colab.config.toml`.
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Copy `clients/opencode.jsonc` again and check that `COLAB_QWEN_URL` is exported in the shell that runs opencode.
 - **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window`, and `qctx`/`qcheck` write it into opencode's `limit.context`. After a restart on a different GPU, run `qcheck` once before opencode.
+- **Several servers: `qcheck` lists only `public`:** Tailscale isn't running or logged in on your computer, the notebook has no `TAILSCALE_AUTHKEY` secret (the banner then has no `tailnet` line), or the key expired. The notebook prints why it couldn't join; its log is `logs/tailscale.log`.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.
 
 ## Development
