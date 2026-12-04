@@ -34,10 +34,6 @@ The script reads the GPUs, then picks the best quant and context that fit. It us
 
 **TPU (Kaggle TPU VM v5e-8, experimental):** llama.cpp can't run on TPUs, so there the script serves the full bf16 weights (~55 GB, downloaded each session) with [vllm-tpu](https://github.com/vllm-project/tpu-inference) 0.28.0, 8-way tensor parallel. The recipe follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab), without its MTP patch, so MTP is off. The first start compiles TPU graphs: expect **20–40 min** before READY. Same secrets, same URL and key, nothing changes on the Mac. Kaggle gives about 20 TPU hours a week, with 9 h sessions.
 
-**Kaggle: skip the model download (optional).** Attach the GGUF as a Kaggle dataset and the script uses it instead of downloading. It looks in every attached dataset or model for `Qwen3.8-27B-<quant>.gguf` and takes the one matching the quant it picks for this GPU (2× T4 → `Q4_K_M`, P100 → `IQ3_XS`), so one dataset holding both covers either GPU. If the attached quant doesn't match, it says so and downloads as usual. To make the dataset once: in a new Kaggle notebook with Internet on and no accelerator, run
-`!pip install -q -U "huggingface_hub[hf_xet]" && hf download bartowski/Qwen3.8-27B-GGUF --include Qwen3.8-27B-Q4_K_M.gguf --local-dir /kaggle/working`
-then Save Version, and create a private dataset from that version's output (/kaggle/working holds up to ~20 GB, enough for one Q4_K_M). Then Add Input → Your Datasets in the server notebook. The download only takes about 1.5 min on Kaggle, so this saves about that much. The READY banner shows the total startup time, so you can compare.
-
 Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed than they add quality. Override with env vars: `QWEN_QUANT=Q4_K_M`, `QWEN_CTX=32768`, `QWEN_REASONING=medium`.
 
 ## Performance (measured, Colab T4, IQ3_XS, 48k context)

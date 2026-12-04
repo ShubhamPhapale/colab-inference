@@ -210,24 +210,7 @@ def install_llama(cc):
     return server, ld
 
 
-def attached_ggufs():
-    """GGUFs in attached Kaggle datasets/models -> {quant: path}. Lets a dataset stand in for the download."""
-    found = {}
-    for f in sorted(glob.glob("/kaggle/input/**/Qwen3.8-27B-*.gguf", recursive=True)):
-        m = re.fullmatch(r"Qwen3\.8-27B-(.+)\.gguf", Path(f).name)
-        if m:
-            found.setdefault(m.group(1), Path(f))
-    return found
-
-
 def install_model(p):
-    attached = attached_ggufs()
-    if p["quant"] in attached:
-        print(f">> using the attached {attached[p['quant']]} (no download)", flush=True)
-        return attached[p["quant"]]
-    if attached:
-        print(f">> attached: {', '.join(attached)}, but this GPU picks {p['quant']} -> downloading it"
-              f" (attach {p['file']} to skip this, or set QWEN_QUANT)", flush=True)
     path = ROOT / "models" / p["file"]
     if path.exists():
         return path
