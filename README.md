@@ -1,6 +1,6 @@
 # colab-inference
 
-Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100) as a **private API**, and use it for agentic coding from your Mac with **opencode**, **Claude Code** or **Codex**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on the Mac.
+Run **Qwen3.8-27B (dense)** on a free notebook GPU (**Google Colab T4**, also Kaggle 2×T4, L4, A100, and experimentally Kaggle's TPU v5e-8) as a **private API**, and use it for agentic coding from your Mac with **opencode**, **Claude Code** or **Codex**. Restarts are one click: with ngrok it's the same URL and key, so nothing changes on the Mac.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ShubhamPhapale/colab-inference/blob/main/Qwen3.8-27B-Colab-Server.ipynb)
 
@@ -18,7 +18,7 @@ Mac: opencode / Claude Code / Codex ──HTTPS + API key──▶ https://<your
 - **[bartowski/Qwen3.8-27B-GGUF](https://huggingface.co/bartowski/Qwen3.8-27B-GGUF)**, with the quant chosen automatically for your GPU (below).
 - **MTP speculative decoding**: the model's built-in draft head roughly **doubles generation speed**.
 - **ngrok free static domain**: the same HTTPS URL forever. If the ngrok secrets are missing or ngrok won't connect, the notebook says why and falls back to a Cloudflare quick tunnel. That URL changes every restart; `qurl <url>` on the Mac switches every client to it.
-- **Supervisor**: the notebook cell stays running and restarts llama-server or the tunnel if either dies.
+- **Supervisor**: the notebook cell stays running and restarts the server or the tunnel if either dies. Before READY it sends one real request, so a setting that only fails on first use counts as a failed start. If the server crashes twice within 15 min, it moves on to the next setting (MTP off, then a smaller context), and it prints the log lines that explain the crash.
 
 ### Adapts to the hardware it lands on
 The script reads the GPUs, then picks the best quant and context that fit. It uses the model's real memory math (16 of 64 layers are full attention, about 35 KB of KV cache per token), calibrated on a T4.
@@ -26,7 +26,7 @@ The script reads the GPUs, then picks the best quant and context that fit. It us
 | Where | GPU | Picks | Status |
 |---|---|---|---|
 | Colab free | 1× T4 15 GB | IQ3_XS, **48k** context | ✅ measured below |
-| Kaggle | 2× T4 | Q4_K_M, 128k context | planned, not yet run |
+| Kaggle | 2× T4 | Q4_K_M, 128k context | runs; fix for GPU 1 running out of memory not yet confirmed |
 | Kaggle | P100 16 GB | IQ3_XS, 64k context | planned, not yet run |
 | Colab Pro | L4 24 GB | Q4_K_M, 128k context | planned, not yet run |
 | Colab Pro | A100 | Q8_0, 128k context | planned, not yet run |
@@ -55,7 +55,7 @@ Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed tha
 ### Tuned for agentic coding
 - Two server slots sharing one KV pool, so side requests (titles, summaries) **don't evict the main session's prompt cache**. Verified: a follow-up turn reused 24,933 of 24,961 tokens after a side request.
 - 8-bit KV cache plus flash attention: twice the context per GB. A host-RAM prompt cache adds more headroom.
-- Prompt batch size 1024 for faster prompt processing.
+- Prompt batch size 2048 when it fits, else 1024, for faster prompt processing. With several GPUs, the last one gets fewer layers, because it also holds the output layer and MTP's working memory.
 - Reasoning effort `low` by default, because thinking tokens are expensive on a T4. Raise it with `QWEN_REASONING`.
 - Qwen's recommended sampling: temp 0.6, top_p 0.95, top_k 20.
 
@@ -159,7 +159,7 @@ Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $CO
 |---|---|---|
 | Code, notebook, client configs | this repo | pulled fresh on every Run all |
 | llama.cpp | official GitHub release | downloaded in seconds |
-| Model | Hugging Face | re-downloaded, about 4 min |
+| Model | Hugging Face | re-downloaded: ~1.5 min on Kaggle, ~4 min on Colab (TPU: ~55 GB) |
 | Key, ngrok token and domain | notebook secrets | kept |
 | Anything else on the VM | the VM | gone, and not needed |
 
