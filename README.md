@@ -34,7 +34,7 @@ The script reads the GPUs, then picks the best quant and context that fit. It us
 
 **TPU (Kaggle TPU VM v5e-8, experimental):** llama.cpp can't run on TPUs, so there the script serves the full bf16 weights (~55 GB, downloaded each session) with [vllm-tpu](https://github.com/vllm-project/tpu-inference), 8-way tensor parallel. It installs the latest vllm-tpu release (looked up on PyPI at each start), which reuses earlier turns of a conversation (prefix caching, added for this model family in 0.29). If the latest fails to install or start, it falls back to 0.28.0, which re-reads the whole conversation every turn (about 5 s per 50k tokens). The recipe follows [ARahim3/kaggle-tpu-lab](https://github.com/ARahim3/kaggle-tpu-lab), which was tested on 0.28.0, without its MTP patch, so MTP is off. The first start compiles TPU graphs: expect **20–40 min** before READY. Same secrets, same URL and key, nothing changes on your computer. Kaggle gives about 20 TPU hours a week, with 9 h sessions.
 
-Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed than they add quality. Override with env vars: `QWEN_QUANT=Q4_K_M`, `QWEN_CTX=32768`, `QWEN_REASONING=medium`.
+Slow GPUs (T4/P100) are capped at Q4_K_M: bigger quants cost much more speed than they add quality. Override with env vars: `QWEN_QUANT=Q4_K_M`, `QWEN_CTX=32768`, `QWEN_REASONING=medium` (and `QWEN_LOG_DIR`, see [Logs](#logs)).
 
 ## Performance (measured, Colab T4, IQ3_XS, 48k context)
 
@@ -210,6 +210,7 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 | llama.cpp | official GitHub release | downloaded in seconds |
 | Model | Hugging Face | re-downloaded: ~1.5 min on Kaggle, ~4 min on Colab (TPU: ~55 GB) |
 | Key, ngrok token and domain | notebook secrets | kept |
+| Logs | the VM, or Google Drive with `QWEN_LOG_DIR` ([Logs](#logs)) | gone, unless on Drive |
 | Anything else on the VM | the VM | gone, and not needed |
 
 ## Files
@@ -228,8 +229,32 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 | `clients/setup.sh` | One-shot setup for all four clients, macOS and Linux |
 | `clients/setup.ps1` | The same for Windows (PowerShell) |
 
+## Logs
+Every process writes its own log in `/content/llm/logs/` (on Kaggle, `/kaggle/tmp/llm/logs` or `/tmp/llm/logs`). Every line starts with UTC time to the millisecond, e.g. `2026-12-04T13:11:26.123Z`, so lines from different logs and from your computer line up.
+
+| File | What's in it |
+|---|---|
+| `supervisor.log` | What the notebook did and when: each install and start step, `READY` with the URLs, restarts, failed public-URL checks. Every 5 min a status line: server, public URL, tailnet, busy slots, GPU memory and use, free RAM, load. |
+| `llama-server.log` | The model server (`vllm.log` on a TPU). For each request: which slot took it, prompt processing progress, generation speed, and when it stopped. Each line also has its level (`I`/`W`/`E`). |
+| `tunnel.log` | ngrok (one line per connection) or cloudflared. |
+| `tailscale.log` | tailscaled, verbose, when `TAILSCALE_AUTHKEY` is set. |
+
+A log over 50 MB is rotated to `<name>.log.1`. Three old copies are kept (`LOG_MAX_BYTES` and `LOG_KEEP` at the top of the script).
+
+While the server cell runs, other cells in the notebook wait for it, so read the logs from the notebook's terminal (`tail -f /content/llm/logs/*.log`) or download them from the file browser. To see what happened around a time, e.g. 13:11 UTC, across all logs: `grep -h 'T13:11' /content/llm/logs/*.log | sort`.
+
+**Keep logs after the runtime ends.** The VM's disk is deleted when a runtime ends. On Colab, put the logs on Google Drive instead: add a cell above the server cell and run it first:
+
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+%env QWEN_LOG_DIR=/content/drive/MyDrive/qwen-logs
+```
+
+Drive writes in the background, so the last few seconds before a runtime is killed can be missing.
+
 ## Troubleshooting
-- **Logs:** `/content/llm/logs/llama-server.log` and `/content/llm/logs/tunnel.log` (on Kaggle, under `/kaggle/tmp/llm` or `/tmp/llm`). On a TPU the server log is `logs/vllm.log`.
+- **Logs:** see [Logs](#logs). When the notebook prints `!! failed to load` or `!! server exited`, the lines under it are the part of `llama-server.log` that explains why.
 - **Kaggle: secrets "not found" even though you added them:** in Add-ons → Secrets, tick **Attached** next to each one for this notebook.
 - **Kaggle TPU: `jax sees 1 cpu device(s)` / `could not open the TPU`:** Kaggle sometimes starts a TPU session with no TPU attached. Stop the session and start it again.
 - **`401` from your computer:** `COLAB_QWEN_KEY` doesn't match the `QWEN_API_KEY` secret.

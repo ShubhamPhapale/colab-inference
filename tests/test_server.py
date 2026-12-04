@@ -1,8 +1,11 @@
-"""Pure functions of qwen_colab_server.py: GPU layer split, speed line, crash-log excerpt, tailnet names.
+"""Pure functions of qwen_colab_server.py: GPU layer split, speed line, crash-log excerpt, tailnet names,
+log timestamps and rotation.
 
 Run: pip install pytest && pytest
 """
 import importlib.util
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -82,3 +85,52 @@ def test_node_name_is_a_valid_tailnet_hostname():
     name = server.node_name("2xt4")
     assert name == f"qwen-{server.PLATFORM}-2xt4"
     assert all(c.isalnum() or c == "-" for c in name) and name == name.lower()
+
+
+def test_log_excerpt_skips_the_backtrace_in_a_stamped_log(tmp_path):
+    log = tmp_path / "llama-server.log"
+    log.write_text("".join(f"2026-12-04T13:11:26.{i:03d}Z {line}\n" for i, line in enumerate([
+        "I slot launch_slot_: id  0 | task 7 | processing task",
+        "E CUDA error: out of memory",
+        "/bin/libggml-base.so.1(ggml_abort+0x15b)[0x7c1ca89fd36b]",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7c1ca984e28b]"])))
+    excerpt = server.log_excerpt(log)
+    assert "CUDA error: out of memory" in excerpt
+    assert excerpt.rstrip().endswith("[0x7c1ca984e28b]")       # the error is the hit, not a frame line
+
+
+def test_now_is_utc_with_milliseconds():
+    assert server.STAMP.match(server.now() + " ")
+
+
+def test_popen_stamped_prefixes_each_line(tmp_path):
+    log = tmp_path / "out.log"
+    proc = server.popen_stamped([sys.executable, "-c", "print('one'); print('two')"], log)
+    proc.wait()
+    for _ in range(50):                            # the copying thread finishes just after the child
+        lines = log.read_text().splitlines()
+        if len(lines) == 2:
+            break
+        time.sleep(0.05)
+    assert [server.STAMP.sub("", line) for line in lines] == ["one", "two"]
+    assert all(server.STAMP.match(line) for line in lines)
+
+
+def test_rotate_leaves_small_logs_alone(tmp_path):
+    log = tmp_path / "a.log"
+    log.write_text("x" * 10)
+    assert not server.rotate(log, max_bytes=100)
+    assert not (tmp_path / "a.log.1").exists()
+
+
+def test_rotate_keeps_the_writer_going_and_drops_the_oldest(tmp_path):
+    log = tmp_path / "a.log"
+    writer = open(log, "ab")                       # like a running server's log handle
+    for n in range(4):
+        writer.write(f"round {n}\n".encode() * 20); writer.flush()
+        assert server.rotate(log, max_bytes=100, keep=2)
+    writer.write(b"after\n"); writer.flush()
+    assert log.read_bytes() == b"after\n"         # truncated in place, writer appends at the new end
+    assert (tmp_path / "a.log.1").read_text().startswith("round 3")
+    assert (tmp_path / "a.log.2").read_text().startswith("round 2")
+    assert not (tmp_path / "a.log.3").exists()

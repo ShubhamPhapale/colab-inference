@@ -17,10 +17,12 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
   HF_TOKEN         optional
 Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
                                     QWEN_NAME=my-t4 (tailnet name: qwen-my-t4)
+                                    QWEN_LOG_DIR=/content/drive/MyDrive/qwen-logs (keep logs off the VM)
 """
 
-import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, time, urllib.request
+import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 T0 = time.time()
@@ -36,6 +38,9 @@ LLAMA_TAG   = "b12966"
 REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
 TEMPLATE    = "templates/qwen3.8-27b.jinja"                # chat template both servers use
 NAME        = os.environ.get("QWEN_NAME", "")               # tailnet name qwen-<NAME>; default <platform>-<gpu>
+LOG_MAX_BYTES = 50 << 20     # a log past this size is rotated: <name>.log.1 .. .<LOG_KEEP>, oldest dropped
+LOG_KEEP      = 3
+STATUS_EVERY  = 300          # seconds between status lines in supervisor.log
 
 # ----------------------------- GPU memory model ----------------------------
 # Qwen3.8-27B architecture (config.json): 16 of 64 layers are full attention, 4 KV heads x 256 dim;
@@ -110,7 +115,7 @@ def secret(name):
 
 
 def sh(cmd, **kw):
-    print("+", cmd if isinstance(cmd, str) else " ".join(map(str, cmd)), flush=True)
+    log("+ " + (cmd if isinstance(cmd, str) else " ".join(map(str, cmd))))
     return subprocess.run(cmd, shell=isinstance(cmd, str), check=True, **kw)
 
 
@@ -128,13 +133,76 @@ def pick_root():
 
 
 ROOT = pick_root()
-LOG_DIR = ROOT / "logs"
+
+
+# ----------------------------- logs ----------------------------------------
+# Everything lands in LOG_DIR, one file per process, every line stamped with UTC wall-clock time:
+#   supervisor.log    this script: each step, restart and failed check, plus a status line every 5 min
+#   llama-server.log  (vllm.log on a TPU) the model server: one block per request (slot, prompt
+#                     progress, speed); llama-server's own timestamps count from its start, so lines
+#                     are stamped here as they arrive
+#   tunnel.log        ngrok or cloudflared, one line per connection
+#   tailscale.log     tailscaled, verbose
+# The VM's disk is gone when the runtime ends; point QWEN_LOG_DIR at a mounted Google Drive folder
+# to keep the logs (README: Logs).
+
+LOG_DIR = Path(os.environ.get("QWEN_LOG_DIR") or ROOT / "logs")
 LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def now():
+    """UTC wall-clock time with milliseconds, e.g. 2026-12-04T13:11:26.123Z."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def log(msg, show=True):
+    """Append to supervisor.log, timestamped, and print it in the notebook unless show is False."""
+    line = f"{now()} {msg}"
+    if show:
+        print(line, flush=True)
+    with open(LOG_DIR / "supervisor.log", "a") as f:
+        f.write(line + "\n")
+
+
+def popen_stamped(cmd, path, **kw):
+    """Start cmd with its output appended to path, each line prefixed with now(). A thread copies
+    the lines across; the child runs in its own session, like the other servers here.
+    restore_signals=False keeps SIGPIPE ignored in the child, as it is in Python: if the notebook
+    kernel restarts, the copying thread is gone, and the server keeps serving with its log writes
+    failing instead of being killed by its next log line."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                            restore_signals=False, **kw)
+
+    def copy(out):
+        with out:
+            for line in proc.stdout:
+                out.write(now().encode() + b" " + line)
+                out.flush()
+
+    threading.Thread(target=copy, args=(open(path, "ab"),), daemon=True).start()
+    return proc
+
+
+def rotate(path, max_bytes=LOG_MAX_BYTES, keep=LOG_KEEP):
+    """Rotate path once it passes max_bytes, while its writer keeps it open: copy it to path.1
+    (older copies move up to path.<keep>, the oldest is dropped), then truncate it in place. Every
+    writer here opens its log in append mode, so it carries on at the new end of the file."""
+    if not path.exists() or path.stat().st_size < max_bytes:
+        return False
+    for i in range(keep - 1, 0, -1):
+        older = path.with_name(f"{path.name}.{i}")
+        if older.exists():
+            older.replace(path.with_name(f"{path.name}.{i + 1}"))
+    shutil.copyfile(path, path.with_name(f"{path.name}.1"))
+    with open(path, "r+b") as f:
+        f.truncate()
+    return True
+
 
 API_KEY = secret("QWEN_API_KEY")
 if not API_KEY:
     API_KEY = "sk-" + secrets.token_urlsafe(24)
-    print("!! No QWEN_API_KEY secret - generated a temporary key (changes on every restart).")
+    log("!! No QWEN_API_KEY secret - generated a temporary key (changes on every restart).")
 
 
 def chat_template():
@@ -148,8 +216,8 @@ def chat_template():
         fetch(f"{REPO_RAW}/{TEMPLATE}", out)
         return out
     except subprocess.CalledProcessError:
-        print("!! could not fetch the chat template; using the model's own (Claude Code may fail with"
-              " 'System message must be at the beginning', and only low/medium/xhigh effort work)", flush=True)
+        log("!! could not fetch the chat template; using the model's own (Claude Code may fail with"
+            " 'System message must be at the beginning', and only low/medium/xhigh effort work)")
         return None
 
 
@@ -260,10 +328,10 @@ def install_llama(cc):
             tgz.unlink()
         if sees_gpu():
             return server, ld
-        print(f"!! official llama.cpp build can't see this GPU (sm_{cc})")
+        log(f"!! official llama.cpp build can't see this GPU (sm_{cc})")
     except Exception as e:
-        print(f"!! llama.cpp download failed: {e}")
-    print(f">> building llama.cpp from source for sm_{cc} (slow: ~1h on 2 vCPUs)")
+        log(f"!! llama.cpp download failed: {e}")
+    log(f">> building llama.cpp from source for sm_{cc} (slow: ~1h on 2 vCPUs)")
     src = ROOT / "src"
     if not src.exists():
         sh(["git", "clone", "-q", "--depth", "1", "--branch", LLAMA_TAG,
@@ -303,7 +371,8 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
            "--cache-ram", "4096",                           # host-RAM prompt cache
            "--jinja", "--reasoning-effort", REASONING,
            "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
-           "--no-ui", "--no-mmproj"]                        # API only: no web chat page on the public URL
+           "--no-ui", "--no-mmproj",                        # API only: no web chat page on the public URL
+           "--log-prefix", "--log-colors", "off"]           # I/W/E level on each line, no colour codes
     if mtp:
         cmd += ["--spec-type", "draft-mtp"]
     if ts:
@@ -322,7 +391,7 @@ def latest_vllm_tpu():
         if re.fullmatch(r"\d+(\.\d+)+", v):
             return v
     except Exception as e:
-        print(f"!! could not look up the latest vllm-tpu ({e})", flush=True)
+        log(f"!! could not look up the latest vllm-tpu ({e})")
     return None
 
 
@@ -360,7 +429,7 @@ def install_vllm_tpu(ver):
         subprocess.run(ok, check=True)
         return py
     except subprocess.CalledProcessError as e:
-        print(f"!! installing vllm-tpu {ver} failed ({e})", flush=True)
+        log(f"!! installing vllm-tpu {ver} failed ({e})")
         return None
 
 
@@ -387,7 +456,7 @@ def install_tpu_weights(py):
     for d in sorted(glob.glob("/kaggle/input/*") + glob.glob("/kaggle/input/datasets/*/*")):
         if (re.search(r"qwen3[-_.]?8[-_.]?27b", Path(d).name, re.I) and Path(d, "config.json").exists()
                 and glob.glob(f"{d}/*.safetensors")):
-            print(f">> using the attached weights in {d}", flush=True)
+            log(f">> using the attached weights in {d}")
             return Path(d)
     dest = ROOT / "models" / "Qwen3.8-27B"
     have = sum(f.stat().st_size for f in dest.glob("*.safetensors")) if dest.exists() else 0
@@ -453,12 +522,14 @@ def start_tailnet(name):
     key = secret("TAILSCALE_AUTHKEY")
     if not key:
         return None, None
-    d, sock, log = install_tailscale(), ROOT / "tailscaled.sock", LOG_DIR / "tailscale.log"
+    d, sock, ts_log = install_tailscale(), ROOT / "tailscaled.sock", LOG_DIR / "tailscale.log"
     keyfile = ROOT / "tailscale.key"                 # passed as file: so it never shows in `ps`
     keyfile.write_text(key); keyfile.chmod(0o600)
+    log(f">> tailscaled  (log: {ts_log})")
     proc = subprocess.Popen([d / "tailscaled", "--tun=userspace-networking", "--state=mem:",
-                             f"--statedir={ROOT / 'tailscale'}", f"--socket={sock}"],
-                            stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+                             f"--statedir={ROOT / 'tailscale'}", f"--socket={sock}",
+                             "--verbose=1"],                # connection-level detail, for debugging drops
+                            stdout=open(ts_log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
     cli = [d / "tailscale", f"--socket={sock}"]
     try:
         subprocess.run(cli + ["up", f"--auth-key=file:{keyfile}", f"--hostname={name}", "--timeout=90s"],
@@ -466,8 +537,8 @@ def start_tailnet(name):
         ip = subprocess.run(cli + ["ip", "-4"], check=True, capture_output=True, text=True).stdout.split()[0]
         return proc, f"http://{ip}:{PORT}"
     except (subprocess.SubprocessError, IndexError) as e:
-        print(f"!! could not join the tailnet ({getattr(e, 'stderr', '') or e}); public URL only."
-              f" Log: {log}", flush=True)
+        log(f"!! could not join the tailnet ({getattr(e, 'stderr', '') or e}); public URL only."
+            f" Log: {ts_log}")
         stop(proc)
         return None, None
     finally:
@@ -483,7 +554,7 @@ def wait_healthy(proc, timeout=900):
             return False
         if time.time() - last >= 300:
             last = time.time()
-            print(f"   ... still starting ({int(last - t0) // 60} min)", flush=True)
+            log(f"   ... still starting ({int(last - t0) // 60} min)")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=3) as r:
                 if r.status == 200:
@@ -526,7 +597,7 @@ def self_test(proc, timeout=600):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = json.load(r)
         except Exception as e:
-            print(f"!! self-test request failed: {e}", flush=True)
+            log(f"!! self-test request failed: {e}")
             return False
         if proc.poll() is not None:
             return False
@@ -541,11 +612,14 @@ def up(proc, timeout):
     return proc is not None and wait_healthy(proc, timeout) and self_test(proc)
 
 
-def log_excerpt(log, n=15):
+STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")       # the prefix popen_stamped adds
+
+
+def log_excerpt(path, n=15):
     """The lines around the last real error in the log (the message, not the backtrace under it)."""
-    lines = open(log, errors="replace").readlines()[-400:]
+    lines = open(path, errors="replace").readlines()[-400:]
     frame = re.compile(r"^\s*(/\S+\(|#\d+\s|\[0x)|\(\+0x[0-9a-f]+\)")
-    hits = [i for i, l in enumerate(lines) if not frame.search(l)
+    hits = [i for i, l in enumerate(lines) if not frame.search(STAMP.sub("", l))
             and re.search(r"error|assert|abort|fail|out of memory|exception|what\(\)", l, re.I)]
     if not hits:
         return "".join(lines[-n:])
@@ -582,17 +656,17 @@ def start_tunnel():
         p.kill(); p.wait()
         tail = "".join(open(log_path, errors="replace").readlines()[-6:])
         if "ERR_NGROK_334" in tail:                  # another server of yours already holds the URL
-            print(f"!! https://{dom} is already served by another running server: this one gets a"
-                  " Cloudflare quick tunnel (with Tailscale, clients find it on the tailnet anyway)", flush=True)
+            log(f"!! https://{dom} is already served by another running server: this one gets a"
+                " Cloudflare quick tunnel (with Tailscale, clients find it on the tailnet anyway)")
         else:
-            print(f"!! ngrok did not come up (wrong token/domain? another ngrok session?):\n{tail}"
-                  "!! falling back to a Cloudflare quick tunnel: its URL changes every run", flush=True)
+            log(f"!! ngrok did not come up (wrong token/domain? another ngrok session?):\n{tail}"
+                "!! falling back to a Cloudflare quick tunnel: its URL changes every run")
     else:
         missing = [n for n, v in (("NGROK_AUTHTOKEN", tok), ("NGROK_DOMAIN", dom)) if not v]
         where = ("Kaggle: Add-ons > Secrets, tick 'Attached' for each" if PLATFORM == "kaggle"
                  else "secret missing, or its 'Notebook access' is off")
-        print(f"!! {' and '.join(missing)} not found ({where}) -> Cloudflare quick tunnel:"
-              " its URL changes every run", flush=True)
+        log(f"!! {' and '.join(missing)} not found ({where}) -> Cloudflare quick tunnel:"
+            " its URL changes every run")
     install_tunnel_bin("cloudflared")
     open(log_path, "w").close()
     p = subprocess.Popen([str(ROOT / "bin/cloudflared"), "tunnel", "--no-autoupdate",
@@ -634,6 +708,8 @@ BANNER_SHOWN = False
 
 
 def banner(url, a, p, tailnet=None):
+    log(f"READY {url}/v1" + (f", tailnet {tailnet}/v1" if tailnet else "")
+        + f", {MODEL_ALIAS} {p['quant']}, context {a['ctx']}, MTP {a['mtp']}", show=False)
     print("\n" + "=" * 72)
     print(f"  READY   base URL : {url}/v1")
     if tailnet:
@@ -653,7 +729,32 @@ def banner(url, a, p, tailnet=None):
     print("=" * 72 + "\n", flush=True)
 
 
-def serve(start, attempts, p, log, timeout=900):
+def status_line(srv, ts, misses):
+    """One line of health numbers for supervisor.log."""
+    parts = [f"server {'up' if srv.poll() is None else 'down'}",
+             "public URL " + ("ok" if not misses else f"{misses} failed checks in a row"),
+             "tailnet " + ("off" if ts is None else "up" if ts.poll() is None else "down")]
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/slots", headers={"Authorization": f"Bearer {API_KEY}"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            slots = json.load(r)
+        parts.append(f"slots busy {sum(bool(x.get('is_processing')) for x in slots)}/{len(slots)}")
+    except Exception:
+        pass                                      # vLLM has no /slots
+    if shutil.which("nvidia-smi"):
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total,utilization.gpu",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+        for i, line in enumerate(out.strip().splitlines()):
+            used, total, util = [x.strip() for x in line.split(",")]
+            parts.append(f"gpu{i} {used}/{total} MiB {util}%")
+    if Path("/proc/meminfo").exists():
+        mem = {k: int(v.split()[0]) for k, v in (l.split(":", 1) for l in open("/proc/meminfo"))}
+        parts.append(f"ram free {mem['MemAvailable'] / 2**20:.1f}/{mem['MemTotal'] / 2**20:.1f} GB")
+    parts.append(f"load {os.getloadavg()[0]:.1f}")
+    return "status: " + ", ".join(parts)
+
+
+def serve(start, attempts, p, server_log, timeout=900):
     """Start the first config that comes up healthy, open the tunnel, then supervise both forever.
     start(attempt) launches the server for one config and returns its Popen, or None if it can't."""
     idx = 0
@@ -662,10 +763,10 @@ def serve(start, attempts, p, log, timeout=900):
         if up(srv, timeout):
             break
         stop(srv)
-        print(f"!! failed to load; from {log}:\n" + log_excerpt(log), flush=True)
+        log(f"!! failed to load; from {server_log}:\n" + log_excerpt(server_log))
         idx += 1
     else:
-        raise SystemExit(f"the server would not start with any config; see the log above ({log}).")
+        raise SystemExit(f"the server would not start with any config; see the log above ({server_log}).")
 
     ts, tailnet = start_tailnet(p["name"])
     tun, url = start_tunnel()
@@ -673,27 +774,35 @@ def serve(start, attempts, p, log, timeout=900):
         raise SystemExit(f"tunnel failed; see {LOG_DIR/'tunnel.log'}")
     banner(url, attempts[idx], p, tailnet)
 
-    misses, crashes = 0, []
+    misses, crashes, last_status = 0, [], 0
     while True:                                   # supervise forever
         time.sleep(30)
+        for f in LOG_DIR.glob("*.log"):
+            if rotate(f):
+                log(f"rotated {f.name} (over {LOG_MAX_BYTES >> 20} MB)", show=False)
+        if time.time() - last_status >= STATUS_EVERY:
+            last_status = time.time()
+            log(status_line(srv, ts, misses), show=False)
         if srv.poll() is not None:
-            print(f"!! server exited ({srv.returncode}); from {log}:\n" + log_excerpt(log), flush=True)
+            log(f"!! server exited ({srv.returncode}); from {server_log}:\n" + log_excerpt(server_log))
             stop(srv)                             # its leftover workers may still hold the GPU/TPU
             crashes = [t for t in crashes if time.time() - t < 900] + [time.time()]
             if len(crashes) >= 2 and idx + 1 < len(attempts):   # same config keeps dying -> next one
                 idx, crashes = idx + 1, []
-                print(f"!! crashed twice in 15 min; switching to {attempts[idx]}", flush=True)
+                log(f"!! crashed twice in 15 min; switching to {attempts[idx]}")
             srv = start(attempts[idx])
             while not up(srv, timeout) and idx + 1 < len(attempts):
                 stop(srv); idx += 1
                 srv = start(attempts[idx])
             banner(url, attempts[idx], p, tailnet)
         if ts is not None and ts.poll() is not None:
-            print("!! tailscaled exited; rejoining the tailnet", flush=True)
+            log("!! tailscaled exited; rejoining the tailnet")
             ts, tailnet = start_tailnet(p["name"])
         misses = 0 if public_ok(url) else misses + 1
+        if misses:
+            log(f"!! public URL check failed ({misses} in a row): {url}/v1/models", show=False)
         if tun.poll() is not None or misses >= 3:
-            print("!! tunnel down; restarting", flush=True)
+            log("!! tunnel down; restarting")
             tun.kill(); tun.wait()
             tun, new_url = start_tunnel()
             if new_url and new_url != url:
@@ -709,8 +818,8 @@ def main_gpu():
     p = plan(g)
     p["name"] = node_name(gpu_label(g))
     cc = min(x["cc"] for x in g)
-    print(f">> {PLATFORM}: {len(g)}x {g[0]['name']} ({sum(x['vram'] for x in g)/1e9:.1f} GB, sm_{cc})"
-          f"  ->  {p['quant']} ({p['size']/1e9:.1f} GB) @ {p['ctx']} ctx  [workdir {ROOT}]", flush=True)
+    log(f">> {PLATFORM}: {len(g)}x {g[0]['name']} ({sum(x['vram'] for x in g)/1e9:.1f} GB, sm_{cc})"
+        f"  ->  {p['quant']} ({p['size']/1e9:.1f} GB) @ {p['ctx']} ctx  [workdir {ROOT}]")
 
     with ThreadPoolExecutor(max_workers=1) as pool:             # download the model while installing llama.cpp
         model_job = pool.submit(install_model, p)
@@ -729,41 +838,40 @@ def main_gpu():
         a["ts"] = tensor_split(g, a["mtp"], a["ub"])
 
     env = dict(os.environ, LD_LIBRARY_PATH=ld, CUDA_CACHE_MAXSIZE=str(4 << 30))  # keep all JIT'd kernels
-    log = LOG_DIR / "llama-server.log"
+    server_log = LOG_DIR / "llama-server.log"
 
     def start(a):
-        print(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
-              + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {log})", flush=True)
-        return subprocess.Popen(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"]), env=env,
-                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+        log(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
+            + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {server_log})")
+        return popen_stamped(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"]), server_log,
+                             env=env)
 
-    serve(start, attempts, p, log)
+    serve(start, attempts, p, server_log)
 
 
 def main_tpu():
-    print(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]", flush=True)
+    log(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]")
     vers = list(dict.fromkeys(v for v in (latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
     while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
         vers.pop(0)
     if not vers:
         sys.exit("!! could not install any vllm-tpu version; see the output above.")
     n, kind = tpu_devices(tpu_py(vers[0]))
-    print(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx", flush=True)
+    log(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx")
     model = install_tpu_weights(tpu_py(vers[0]))
     tmpl = chat_template()
-    env, log = tpu_env(), LOG_DIR / "vllm.log"
+    env, server_log = tpu_env(), LOG_DIR / "vllm.log"
 
     def start(a):
         if not install_vllm_tpu(a["ver"]):          # fallback version, installed on first use
             return None
-        print(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
-              f" log: {log})", flush=True)
-        return subprocess.Popen(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl), env=env,
-                                stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
+        log(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
+            f" log: {server_log})")
+        return popen_stamped(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl), server_log, env=env)
 
     ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
     attempts = [dict(ver=v, ctx=c, mtp=False) for v in vers for c in ctxs]
-    serve(start, attempts, dict(quant="bf16", name=node_name("tpu")), log, timeout=5400)
+    serve(start, attempts, dict(quant="bf16", name=node_name("tpu")), server_log, timeout=5400)
 
 
 def main():
