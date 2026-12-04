@@ -382,11 +382,16 @@ def banner(url, a, p):
 # 8-way tensor parallel. Recipe from github.com/ARahim3/kaggle-tpu-lab (MIT), without its MTP patch:
 # stock vllm-tpu 0.28.0 corrupts output with MTP on this model, so MTP stays off here.
 TPU_HF_REPO = "Qwen/Qwen3.8-27B"
-VLLM_TPU    = "0.28.0"
+# Newest first. 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention models like
+# this one (tpu-inference #3422); 0.28.0 re-reads the whole conversation every turn but is the
+# version the recipe tested, so it is the fallback.
+VLLM_TPU_VERSIONS = ["0.34.0", "0.28.0"]
 TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
 TPU_SEQS    = 4
-TPU_VENV    = ROOT / "venv-tpu"
-TPU_PY      = TPU_VENV / "bin" / "python"
+
+
+def tpu_py(ver):
+    return ROOT / f"venv-tpu-{ver}" / "bin" / "python"
 
 
 def has_tpu():
@@ -401,24 +406,32 @@ def tpu_env():
     return env
 
 
-def install_vllm_tpu():
-    ok = [str(TPU_PY), "-c", "import importlib.util as u; "
+def install_vllm_tpu(ver):
+    """vllm-tpu==ver in its own venv (kept across re-runs). Returns its python, or None if it failed."""
+    py = tpu_py(ver)
+    ok = [str(py), "-c", "import importlib.util as u; "
           "assert u.find_spec('vllm') and u.find_spec('tpu_inference')"]
-    if TPU_PY.exists() and subprocess.run(ok, capture_output=True).returncode == 0:
-        return
-    shutil.rmtree(TPU_VENV, ignore_errors=True)
-    sh([sys.executable, "-m", "pip", "install", "-q", "uv"])
-    sh([sys.executable, "-m", "uv", "venv", str(TPU_VENV), "--python", sys.executable, "-q"])
-    # CPU torch: the default PyPI torch pulls ~3 GB of CUDA libraries a TPU never uses.
-    sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(TPU_PY),
-        "--torch-backend=cpu", f"vllm-tpu=={VLLM_TPU}"])
-    subprocess.run(ok, check=True)
+    if py.exists() and subprocess.run(ok, capture_output=True).returncode == 0:
+        return py
+    venv = py.parent.parent
+    shutil.rmtree(venv, ignore_errors=True)
+    try:
+        sh([sys.executable, "-m", "pip", "install", "-q", "uv"])
+        sh([sys.executable, "-m", "uv", "venv", str(venv), "--python", sys.executable, "-q"])
+        # CPU torch: the default PyPI torch pulls ~3 GB of CUDA libraries a TPU never uses.
+        sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(py),
+            "--torch-backend=cpu", f"vllm-tpu=={ver}"])
+        subprocess.run(ok, check=True)
+        return py
+    except subprocess.CalledProcessError as e:
+        print(f"!! installing vllm-tpu {ver} failed ({e})", flush=True)
+        return None
 
 
-def tpu_devices():
+def tpu_devices(py):
     code = ("import jax; d = jax.devices(); "
             "print('TPU_CHECK', len(d), d[0].platform, '|', getattr(d[0], 'device_kind', ''))")
-    r = subprocess.run([str(TPU_PY), "-c", code], capture_output=True, text=True, env=tpu_env(), timeout=300)
+    r = subprocess.run([str(py), "-c", code], capture_output=True, text=True, env=tpu_env(), timeout=300)
     m = re.search(r"TPU_CHECK (\d+) (\S+) \| (.*)", r.stdout)
     restart = ("   Kaggle sometimes starts a TPU session without a TPU attached: stop the session and"
                " start it again." if PLATFORM == "kaggle" else "")
@@ -433,7 +446,7 @@ def tpu_devices():
     return n, kind
 
 
-def install_tpu_weights():
+def install_tpu_weights(py):
     # An attached Kaggle copy of Qwen/Qwen3.8-27B (any dataset named like qwen3-8-27b) skips the download.
     for d in sorted(glob.glob("/kaggle/input/*") + glob.glob("/kaggle/input/datasets/*/*")):
         if (re.search(r"qwen3[-_.]?8[-_.]?27b", Path(d).name, re.I) and Path(d, "config.json").exists()
@@ -444,9 +457,9 @@ def install_tpu_weights():
     have = sum(f.stat().st_size for f in dest.glob("*.safetensors")) if dest.exists() else 0
     if shutil.disk_usage(ROOT).free + have < 60e9:
         sys.exit(f"!! {ROOT} has {shutil.disk_usage(ROOT).free / 1e9:.0f} GB free; the bf16 weights need ~56 GB.")
-    hf = TPU_VENV / "bin" / "hf"            # the venv's huggingface_hub is recent; the image's may not be
+    hf = py.parent / "hf"                   # the venv's huggingface_hub is recent; the image's may not be
     if not hf.exists():
-        sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(TPU_PY), "huggingface_hub[hf_xet]"])
+        sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(py), "huggingface_hub[hf_xet]"])
     env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")
     if secret("HF_TOKEN"):
         env["HF_TOKEN"] = secret("HF_TOKEN")
@@ -469,35 +482,43 @@ def tpu_chat_template(model):
     return out
 
 
-def tpu_server_cmd(model, ctx, tmpl):
-    cmd = [str(TPU_PY), "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
+def tpu_server_cmd(ver, model, ctx, tmpl):
+    cmd = [str(tpu_py(ver)), "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
            "--served-model-name", MODEL_ALIAS, "--host", "127.0.0.1", "--port", str(PORT),
            "--api-key", API_KEY, "--tensor-parallel-size", "8",
            "--max-model-len", str(ctx), "--max-num-seqs", str(TPU_SEQS),
            "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
            "--limit-mm-per-prompt", json.dumps({"image": 0, "video": 0})]   # text only: ~10 min less compiling
+    if ver != "0.28.0":                     # reuse earlier turns' prompt (0.28.0 has it off for this model)
+        cmd += ["--enable-prefix-caching"]
     if tmpl:
         cmd += ["--chat-template", str(tmpl)]
     return cmd
 
 
 def main_tpu():
-    print(f">> {PLATFORM}: TPU found -> vllm-tpu {VLLM_TPU} (installing)  [workdir {ROOT}]", flush=True)
-    install_vllm_tpu()
-    n, kind = tpu_devices()
+    print(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]", flush=True)
+    vers = VLLM_TPU_VERSIONS[:]
+    while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
+        vers.pop(0)
+    if not vers:
+        sys.exit("!! could not install any vllm-tpu version; see the output above.")
+    n, kind = tpu_devices(tpu_py(vers[0]))
     print(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx", flush=True)
-    model = install_tpu_weights()
+    model = install_tpu_weights(tpu_py(vers[0]))
     tmpl = tpu_chat_template(model)
     env, log = tpu_env(), LOG_DIR / "vllm.log"
 
     def start(a):
-        print(f">> vllm ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min; log: {log})", flush=True)
-        return subprocess.Popen(tpu_server_cmd(model, a["ctx"], tmpl), env=env,
+        if not install_vllm_tpu(a["ver"]):          # fallback version, installed on first use
+            return subprocess.Popen(["false"], start_new_session=True)   # failed start -> next attempt
+        print(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
+              f" log: {log})", flush=True)
+        return subprocess.Popen(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl), env=env,
                                 stdout=open(log, "ab"), stderr=subprocess.STDOUT, start_new_session=True)
 
-    attempts = [dict(ctx=TPU_CTX, mtp=False)]
-    if TPU_CTX > 131072:                    # out of HBM at full context -> retry smaller
-        attempts.append(dict(ctx=131072, mtp=False))
+    ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
+    attempts = [dict(ver=v, ctx=c, mtp=False) for v in vers for c in ctxs]
     serve(start, attempts, dict(quant="bf16"), log, timeout=5400)
 
 
