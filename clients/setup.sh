@@ -99,6 +99,12 @@ qcodex()    { _qwen_route; codex -p colab -c "model_providers.colab.base_url=\"$
 qopencode() { _qwen_route; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; _qwen_done; }
 qpi()       { _qwen_route; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
                 "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; _qwen_done; }
+qrun()      {  # any other client: qrun <command> [args...]; the command reads QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL, QWEN_CTX
+  [ $# -gt 0 ] || { echo "usage: qrun <command> [args...]" >&2; return 2; }
+  _qwen_route
+  QWEN_BASE_URL=$QWEN_PICK_URL QWEN_API_KEY=$COLAB_QWEN_KEY QWEN_MODEL=qwen3.8-27b QWEN_CTX=$QWEN_PICK_CTX "$@"
+  _qwen_done
+}
 qcheck()    {
   local list; list=$(qservers)
   [ -n "$list" ] || { echo "no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)"; return 1; }
@@ -155,6 +161,7 @@ echo "  qopencode   # opencode on the best server (plain 'opencode' unchanged)"
 echo "  qclaude     # Claude Code on the best server (plain 'claude' unchanged)"
 echo "  qcodex      # Codex on the best server (plain 'codex' unchanged)"
 echo "  qpi         # pi on the best server (plain 'pi' unchanged)"
+echo "  qrun <cmd>  # any other client: <cmd> gets QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL and QWEN_CTX"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
 echo "  Each launch picks the best server that answers (largest context); QWEN_SERVER=tpu qclaude picks one."
 echo "  A launch on a tailnet server stays on it, and moves to another only if it stops answering (needs python3)."

@@ -172,6 +172,13 @@ function qpi {   # pi on the best server; plain `pi` is unchanged
         if ($LASTEXITCODE -eq 0) { pi --model colab/qwen3.8-27b --thinking medium @args }
     } finally { _QwenDone $s }
 }
+function qrun {   # any other client: qrun <command> [args...]; the command reads QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL, QWEN_CTX
+    if (-not $args) { Write-Host 'usage: qrun <command> [args...]'; return }
+    $s = _QwenRoute
+    $cmd, $rest = $args
+    $vars = @{ QWEN_BASE_URL = $s.Url; QWEN_API_KEY = $env:COLAB_QWEN_KEY; QWEN_MODEL = 'qwen3.8-27b'; QWEN_CTX = $s.Context }
+    try { _QwenWithEnv $vars { & $cmd @rest } } finally { _QwenDone $s }
+}
 function qcheck {
     $list = qservers
     if (-not $list) { Write-Host 'no server answered (notebook not READY yet, wrong key, or wrong URL: qurl <url>)'; return }
@@ -242,6 +249,7 @@ Write-Host "  qopencode   # opencode on the best server (plain 'opencode' unchan
 Write-Host "  qclaude     # Claude Code on the best server (plain 'claude' unchanged)"
 Write-Host "  qcodex      # Codex on the best server (plain 'codex' unchanged)"
 Write-Host "  qpi         # pi on the best server (plain 'pi' unchanged)"
+Write-Host '  qrun <cmd>  # any other client: <cmd> gets QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL and QWEN_CTX'
 Write-Host '  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it'
 Write-Host '  Each launch picks the best server that answers (largest context); $env:QWEN_SERVER=''tpu'' picks one.'
 Write-Host '  A launch on a tailnet server stays on it, and moves to another only if it stops answering (needs Python 3).'

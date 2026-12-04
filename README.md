@@ -167,6 +167,12 @@ Any OpenAI- or Anthropic-compatible client works:
 
 Quick check: `curl https://<your-domain>/v1/models -H "Authorization: Bearer $COLAB_QWEN_KEY"`
 
+To give another client the same server choice, and the move to another server when one dies, start it with `qrun`. It picks the server, then runs your command with `QWEN_BASE_URL` (no `/v1`), `QWEN_API_KEY`, `QWEN_MODEL` and `QWEN_CTX` set:
+```bash
+qrun sh -c 'OPENAI_BASE_URL=$QWEN_BASE_URL/v1 OPENAI_API_KEY=$QWEN_API_KEY aider --model openai/$QWEN_MODEL'
+qrun python my_agent.py      # a script of your own that reads QWEN_BASE_URL and QWEN_API_KEY
+```
+
 ## Several servers at once (optional)
 Run the notebook on Colab and on Kaggle (GPU or TPU) at the same time, and every client launch picks the best server that's up. Free ngrok has one URL, so only one server can hold it; the others join your private [Tailscale](https://tailscale.com) network instead, which is free for personal use.
 
