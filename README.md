@@ -112,6 +112,7 @@ The `READY` banner in the notebook prints the URL and the context size. The conf
 mkdir -p ~/.config/opencode && cp ~/colab-inference/clients/opencode.jsonc ~/.config/opencode/opencode.jsonc
 opencode
 ```
+Thinking level: **Ctrl+T** cycles the `low` / `medium` / `high` variants in the TUI (`opencode run --variant high "..."` on the command line). With no variant picked, the server default applies (`QWEN_REASONING`, `low`). Each variant is sent as `reasoning_effort`, which the server applies per request.
 
 ### Claude Code
 `clients/claude-code.sh` points Claude Code at the server through its Anthropic-compatible API. Use it per-terminal, so your normal Claude login is untouched:
