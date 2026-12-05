@@ -183,11 +183,17 @@ One-time setup:
 
 Each Colab notebook then joins as `qwen-colab-<gpu>`, e.g. `qwen-colab-t4` (choose your own with `QWEN_NAME`), with no public URL. Kaggle is the `public` server. On your computer:
 - `qcheck` lists every server that answers, best first.
-- `qopencode`, `qclaude`, `qcodex` and `qpi` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
-- `QWEN_SERVER=t4 qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='t4'`). `QWEN_SERVER=public` uses the ngrok URL, i.e. Kaggle.
-- If that server stops answering (its notebook stopped or the runtime ended), the session moves to the best other server without a restart. The request in flight when it died fails, and the client's automatic retry lands on the new server. The new server has none of the conversation cached, so its first reply takes longer while it reads the whole conversation.
+- `qopencode`, `qclaude`, `qcodex`, `qpi` and `qrun` all go through one local router, which decides per conversation (below). With servers of different sizes, clients are told the smallest context, so a conversation fits on whichever server it lands on.
+- `QWEN_SERVER=t4 qclaude` uses only servers whose name contains `t4` (PowerShell: `$env:QWEN_SERVER='t4'`), and gets that server's full context. `QWEN_SERVER=public` uses the ngrok URL, i.e. Kaggle.
 
-How the move works: when a shortcut picks a tailnet server, it starts a small relay for that launch ([`clients/qwen-relay.py`](clients/qwen-relay.py), Python standard library only) and points the client at it on `127.0.0.1`. The relay passes bytes through unchanged and only changes server when a new connection can't reach the current one; it stops when the client exits. It needs Python 3: built into Linux, part of the Xcode Command Line Tools on macOS (`xcode-select --install`), [python.org](https://www.python.org/downloads/) or `winget install Python.Python.3.12` on Windows. Without Python, or with `QWEN_RELAY=0`, the shortcuts connect straight to the server as before. Its log, one line per connection with the request, bytes each way, duration and which side closed, is `~/.config/colab-qwen/relay.log`.
+**The router** ([`clients/qwen-router.py`](clients/qwen-router.py), Python standard library only) runs once per computer on `127.0.0.1:18091`. The first shortcut starts it and it keeps running, doing nothing while idle (stop it with `curl -s 127.0.0.1:18091/router/quit`). It checks which servers are up when a shortcut starts, when a server stops answering, and every 5 minutes while requests come in, never while idle, so it doesn't use up free ngrok's monthly request quota. It keeps the servers' prompt caches working, which is what makes long agent sessions fast:
+- **A conversation stays on the server that has it cached.** It recognises a conversation by its system prompt and first message, which stay the same on every turn, so each turn only costs reading the new part. It passes request bodies on byte for byte.
+- **A new conversation goes to the idle server:** a second session, or a subagent from pi, Claude Code or opencode, goes to the server with the fewest sessions active in the last 20 minutes, then to the one with the most free memory. A tiny side request (a title) doesn't count as a session.
+- **A server never gets more than fits.** On a llama.cpp server, all requests running at once share one memory pool (the T4's 48k tokens). If they overflow it, the server fails every one of them with `Context size has been exceeded` and drops their caches. So the router lets a request through only while it fits alongside the ones already running, estimated from its size, and otherwise holds it until there's room (up to 4 min, then `503`, which clients retry). A conversation waits for its own server rather than moving, because moving means re-reading it from scratch.
+- **A conversation moves only if its server stops answering** (its notebook stopped, the runtime ended): to the best other server, without restarting the client. The new server reads the whole conversation once.
+- A request that its server closes without any answer is sent once more (on some mobile networks the request may not fully arrive), and connections to tailnet servers use small packets for the same reason.
+
+It needs Python 3: built into Linux, part of the Xcode Command Line Tools on macOS (`xcode-select --install`), [python.org](https://www.python.org/downloads/) or `winget install Python.Python.3.12` on Windows. Without Python, or with `QWEN_ROUTER=0`, a shortcut connects straight to the best single server. Its log, one line per request with the conversation, the server, how long it waited, bytes each way and the status, is `~/.config/colab-qwen/router.log`. `curl -s 127.0.0.1:18091/router/status` shows the servers, what's running on each, and which conversation is where.
 
 Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. A Colab server without the `TAILSCALE_AUTHKEY` secret (or one that can't join) takes the ngrok URL as before. If two servers want ngrok, the second gets a Cloudflare URL: run `qurl <that URL>` on your computer to use it. Devices without Tailscale reach only the ngrok server.
 
@@ -228,14 +234,14 @@ Traffic to tailnet servers goes directly over Tailscale: only your devices can r
 | `Qwen3.8-27B-Colab-Server.ipynb` | Open → Run all. Pulls the latest `qwen_colab_server.py` from this repo. |
 | `qwen_colab_server.py` | Detect hardware → plan → download → serve → tunnel → supervise. Settings at the top. |
 | `templates/qwen3.8-27b.jinja` | Chat template both servers use: Qwen's, with the changes listed in its header |
-| `tests/` | pytest suite for the template, the script's pure functions and the relay |
+| `tests/` | pytest suite for the template, the script's pure functions and the router |
 | `LICENSE` | MIT |
 | `clients/opencode.jsonc` | opencode provider config, passed per launch as `OPENCODE_CONFIG` |
 | `clients/claude-code.sh` | Claude Code environment variables |
 | `clients/codex-colab.config.toml` | Codex `colab` profile (provider and model) |
 | `clients/pi.models.json` | pi `colab` provider (model, thinking levels) |
 | `clients/pi-models.mjs` | Writes that provider into pi's `models.json` with the server's URL and context |
-| `clients/qwen-relay.py` | Per-launch relay: keeps a session on its tailnet server, moves it if that server dies |
+| `clients/qwen-router.py` | Local router: each conversation on the server that has it cached, new ones on the idle server, never more than fits, moves if a server dies |
 | `clients/setup.sh` | One-shot setup for all four clients, macOS and Linux |
 | `clients/setup.ps1` | The same for Windows (PowerShell) |
 
@@ -276,11 +282,11 @@ Drive writes in the background, so the last few seconds before a runtime is kill
 - **opencode doesn't list `colab/qwen3.8-27b`:** the config must use `provider` (singular) with `npm: @ai-sdk/openai-compatible`. Check that `COLAB_QWEN_URL`, `COLAB_QWEN_KEY` and `QWEN_CTX` are set in the shell that runs it (`qopencode` sets them).
 - **Context size:** it depends on the GPU, and the shortcuts read it from the server (`/v1/models` → `n_ctx`, or `max_model_len` on a TPU) every time you start one. `qclaude` sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `qcodex` sets `model_context_window` (and compacts at 80% of it), `qopencode` sets `QWEN_CTX` for opencode's `limit.context`, and `qpi` writes it into pi's model entry.
 - **Several servers: `qcheck` lists only `public`:** Tailscale isn't running or logged in on your computer, the notebook has no `TAILSCALE_AUTHKEY` secret (the banner then has no `tailnet` line), or the key expired. The notebook prints why it couldn't join; its log is `logs/tailscale.log`.
-- **`qwen: relay did not start`:** the shortcut connected straight to the server instead, so the session won't move if that server dies. The reason is at the end of `~/.config/colab-qwen/relay.log`. Usually Python 3 is missing.
+- **`qwen: router did not start`:** the shortcut connected straight to one server instead. See `~/.config/colab-qwen/router.log`; another program on port 18091 can be avoided with `QWEN_ROUTER_PORT`.
 - **Out of memory after changing settings:** lower `QWEN_CTX`. The script also steps the context down by itself if loading fails.
 
 ## Development
-`pip install pytest jinja2 && pytest`: tests for the chat template, the script's pure functions and the relay.
+`pip install pytest jinja2 && pytest`: tests for the chat template, the script's pure functions and the router.
 
 ## Credits
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) by the Qwen team (Apache-2.0). `templates/qwen3.8-27b.jinja` is derived from its chat template.

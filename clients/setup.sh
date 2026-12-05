@@ -41,7 +41,8 @@ export COLAB_QWEN_KEY='$KEY'
 export COLAB_QWEN_URL='$URL'
 ENV
 )
-for f in claude-code.sh opencode.jsonc pi.models.json pi-models.mjs qwen-relay.py; do cp "$HERE/$f" "$CFG/$f"; done
+for f in claude-code.sh opencode.jsonc pi.models.json pi-models.mjs qwen-router.py; do cp "$HERE/$f" "$CFG/$f"; done
+rm -f "$CFG/qwen-relay.py"   # replaced by qwen-router.py
 
 # 2) shell shortcuts, in a marked block that a re-run replaces (the file is touched only if the block changed)
 RC="$HOME/.zshrc"; [ "$(basename "${SHELL:-}")" = bash ] && RC="$HOME/.bashrc"
@@ -76,21 +77,31 @@ _qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> 
     echo "qwen: no server answered${QWEN_SERVER:+ matching '$QWEN_SERVER'}; trying $QWEN_PICK_URL" >&2
   fi
 }
-_qwen_route() {  # _qwen_pick; for a tailnet server, also a relay for this launch (qwen-relay.py): the session stays
-                 # on that server and moves to another only if it stops answering. QWEN_RELAY=0 connects directly.
-  _qwen_pick; QWEN_RELAY_PID=
-  case "$QWEN_PICK_NAME" in qwen-*) ;; *) return 0 ;; esac
-  [ "${QWEN_RELAY:-1}" != 0 ] && command -v python3 >/dev/null 2>&1 || return 0
-  local pf port pid i=0
-  pf=$(mktemp) || return 0
-  ( python3 ~/.config/colab-qwen/qwen-relay.py --upstream "$QWEN_PICK_URL" --name "$QWEN_PICK_NAME" \
-      --port-file "$pf" --parent $$ </dev/null >/dev/null 2>&1 & )
-  while [ ! -s "$pf" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
-  read -r port pid < "$pf"; rm -f "$pf"
-  if [ -n "$port" ]; then QWEN_RELAY_PID=$pid; QWEN_PICK_URL=http://127.0.0.1:$port
-  else echo "qwen: relay did not start (see ~/.config/colab-qwen/relay.log); connecting directly" >&2; fi
+_qwen_hello() { curl -s -m 30 "http://127.0.0.1:$1/router/hello?server=${QWEN_SERVER:-}" 2>/dev/null; }
+_qwen_route() {  # point this launch at the local router (qwen-router.py), started if needed -> QWEN_PICK_URL, QWEN_PICK_CTX.
+                 # It sends each conversation to the server that has it cached, new ones (subagents too) to the
+                 # idle server, and never more to a server than fits. QWEN_ROUTER=0: straight to one server.
+  local port=${QWEN_ROUTER_PORT:-18091} want r ver ctx names i=0
+  if [ "${QWEN_ROUTER:-${QWEN_RELAY:-1}}" != 0 ] && command -v python3 >/dev/null 2>&1; then
+    want=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' ~/.config/colab-qwen/qwen-router.py 2>/dev/null)
+    r=$(_qwen_hello "$port")
+    if [ "${r%% *}" != "$want" ]; then
+      [ -n "$r" ] && curl -s -m 5 "http://127.0.0.1:$port/router/quit" >/dev/null   # an older router: replace it
+      ( python3 ~/.config/colab-qwen/qwen-router.py --port "$port" </dev/null >/dev/null 2>&1 & )
+      r=; while [ -z "$r" ] && [ $i -lt 100 ]; do sleep 0.1; r=$(_qwen_hello "$port"); i=$((i + 1)); done
+    fi
+    if [ -n "$r" ]; then
+      read -r ver ctx names <<< "$r"
+      QWEN_PICK_URL=http://127.0.0.1:$port${QWEN_SERVER:+/s/$QWEN_SERVER}; QWEN_PICK_NAME=router
+      QWEN_PICK_CTX=$ctx; [ "${ctx:-0}" -gt 0 ] 2>/dev/null || QWEN_PICK_CTX=${QWEN_CTX:-49152}
+      echo "qwen: router on 127.0.0.1:$port, servers: ${names:--}, context $QWEN_PICK_CTX" >&2
+      return 0
+    fi
+    echo "qwen: router did not start (see ~/.config/colab-qwen/router.log); connecting directly" >&2
+  fi
+  _qwen_pick
 }
-_qwen_done() { local rc=$?; [ -n "${QWEN_RELAY_PID:-}" ] && kill "$QWEN_RELAY_PID" 2>/dev/null; QWEN_RELAY_PID=; return $rc; }
+_qwen_done() { return $?; }   # the router is shared and keeps running (idle, it does nothing)
 qctx()      { _qwen_pick 2>/dev/null; echo "$QWEN_PICK_CTX"; }
 qclaude()   { _qwen_route; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
                 export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ); _qwen_done; }
@@ -163,5 +174,6 @@ echo "  qcodex      # Codex on the best server (plain 'codex' unchanged)"
 echo "  qpi         # pi on the best server (plain 'pi' unchanged)"
 echo "  qrun <cmd>  # any other client: <cmd> gets QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL and QWEN_CTX"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
-echo "  Each launch picks the best server that answers (largest context); QWEN_SERVER=tpu qclaude picks one."
-echo "  A launch on a tailnet server stays on it, and moves to another only if it stops answering (needs python3)."
+echo "  QWEN_SERVER=t4 qclaude uses only servers whose name contains t4."
+echo "  With python3, every launch goes through one local router: a conversation stays on the server that has it"
+echo "  cached, new ones (subagents too) go to the idle server, and it moves only if its server dies."

@@ -103,27 +103,42 @@ function _QwenPython {   # a real Python 3 (not the Microsoft Store shortcut), a
     $p = Get-Command python -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\WindowsApps\*' } | Select-Object -First 1
     if ($p) { return [pscustomobject]@{ Exe = $p.Source; Args = @() } }
 }
-function _QwenRoute {   # _QwenPick; for a tailnet server, also a relay for this launch (qwen-relay.py): the session
-                        # stays on that server and moves to another only if it stops answering. $env:QWEN_RELAY='0': direct.
-    $s = _QwenPick
-    $s | Add-Member -NotePropertyName RelayPid -NotePropertyValue $null -Force
-    $py = _QwenPython
-    if ($s.Name -notlike 'qwen-*' -or $env:QWEN_RELAY -eq '0' -or -not $py) { return $s }
-    $cfg = Join-Path $HOME '.config\colab-qwen'
-    $pf = Join-Path ([IO.Path]::GetTempPath()) "qwen-relay-$([guid]::NewGuid().ToString('N')).port"
-    $argv = $py.Args + @((Join-Path $cfg 'qwen-relay.py'), '--upstream', $s.Url, '--name', $s.Name, '--port-file', $pf, '--parent', $PID)
-    Start-Process -FilePath $py.Exe -ArgumentList ($argv | ForEach-Object { '"' + $_ + '"' }) -WindowStyle Hidden
-    for ($i = 0; $i -lt 50 -and -not (Test-Path $pf); $i++) { Start-Sleep -Milliseconds 100 }
-    if (Test-Path $pf) {
-        $port, $relayPid = (Get-Content $pf -Raw).Trim() -split '\s+'
-        Remove-Item $pf
-        $s.Url = "http://127.0.0.1:$port"; $s.RelayPid = [int]$relayPid
-    } else {
-        Write-Host "qwen: relay did not start (see $cfg\relay.log); connecting directly"
-    }
-    return $s
+function _QwenHello($Port) {
+    try {
+        $u = "http://127.0.0.1:$Port/router/hello?server=$env:QWEN_SERVER"
+        return (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri $u).Content.Trim()
+    } catch { return $null }
 }
-function _QwenDone($s) { if ($s.RelayPid) { Stop-Process -Id $s.RelayPid -ErrorAction SilentlyContinue } }
+function _QwenRoute {   # point this launch at the local router (qwen-router.py), started if needed. It sends each
+                        # conversation to the server that has it cached, new ones (subagents too) to the idle server,
+                        # and never more to a server than fits. $env:QWEN_ROUTER='0': straight to one server.
+    $py = _QwenPython
+    $port = if ($env:QWEN_ROUTER_PORT) { $env:QWEN_ROUTER_PORT } else { '18091' }
+    $cfg = Join-Path $HOME '.config\colab-qwen'
+    if ($env:QWEN_ROUTER -ne '0' -and $env:QWEN_RELAY -ne '0' -and $py) {
+        $script = Join-Path $cfg 'qwen-router.py'
+        $want = [regex]::Match((Get-Content $script -Raw), '(?m)^VERSION = "(.*)"').Groups[1].Value
+        $r = _QwenHello $port
+        if (-not $r -or ($r -split ' ')[0] -ne $want) {
+            if ($r) { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri "http://127.0.0.1:$port/router/quit" | Out-Null } catch {} }
+            $argv = $py.Args + @($script, '--port', $port)
+            Start-Process -FilePath $py.Exe -ArgumentList ($argv | ForEach-Object { '"' + $_ + '"' }) -WindowStyle Hidden
+            $r = $null
+            for ($i = 0; $i -lt 100 -and -not $r; $i++) { Start-Sleep -Milliseconds 100; $r = _QwenHello $port }
+        }
+        if ($r) {
+            $ver, $ctx, $names = $r -split ' ', 3
+            $ctx = [int]$ctx
+            if ($ctx -le 0) { $ctx = if ($env:QWEN_CTX) { [int]$env:QWEN_CTX } else { 49152 } }
+            $url = "http://127.0.0.1:$port" + $(if ($env:QWEN_SERVER) { "/s/$env:QWEN_SERVER" } else { '' })
+            Write-Host "qwen: router on 127.0.0.1:$port, servers: $names, context $ctx"
+            return [pscustomobject]@{ Context = $ctx; Name = 'router'; Url = $url }
+        }
+        Write-Host "qwen: router did not start (see $cfg\router.log); connecting directly"
+    }
+    return _QwenPick
+}
+function _QwenDone($s) { }   # the router is shared and keeps running (idle, it does nothing)
 function _QwenWithEnv($Vars, [scriptblock]$Run) {   # run with extra environment variables, then restore
     $saved = @{}
     foreach ($k in $Vars.Keys) {
@@ -211,7 +226,7 @@ foreach ($p in $Profiles) {
 $Cfg = Join-Path $HOME '.config\colab-qwen'
 New-Item -ItemType Directory -Force -Path $Cfg | Out-Null
 Copy-Item (Join-Path $Here 'opencode.jsonc'), (Join-Path $Here 'pi.models.json'), (Join-Path $Here 'pi-models.mjs'),
-    (Join-Path $Here 'qwen-relay.py') $Cfg
+    (Join-Path $Here 'qwen-router.py') $Cfg
 $Ocg = Join-Path $HOME '.config\opencode\opencode.jsonc'
 if ((Test-Path $Ocg) -and ((Get-Content $Ocg -TotalCount 1) -match '^// (opencode config, written by clients/setup|Mac: (save as )?~/.config/opencode)')) {
     Move-Item $Ocg "$Ocg.bak.$([DateTimeOffset]::Now.ToUnixTimeSeconds())"
