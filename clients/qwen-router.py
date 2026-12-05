@@ -43,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "2"
+VERSION = "3"
 PORT = int(os.environ.get("QWEN_ROUTER_PORT", "18091"))
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CFG = Path.home() / ".config" / "colab-qwen"
@@ -57,7 +57,8 @@ ACTIVE_WINDOW = 20 * 60               # a conversation counts as active this lon
 AGENT_TOKENS = 2000                   # smaller ones (titles, summaries) don't count as a session on a server
 FORGET_AFTER = 6 * 3600               # then its server is forgotten too
 QUEUE_MAX = 240                       # longest wait for room on a server
-BYTES_PER_TOKEN = 3                   # JSON is at least this many bytes per token: estimates err high
+BYTES_PER_TOKEN = 1.75                # prose and code take 3-4 bytes per token, digit-heavy text 1.8
+                                      # (measured): estimates err high, so a server is never overfilled
 DEFAULT_REPLY = 8192                  # tokens kept free for the reply when the request sets no limit
 MAX_REPLY = 16384
 MSS = int(os.environ.get("QWEN_RELAY_MSS", "1000"))   # see the docstring; 0: the system's choice
@@ -108,7 +109,7 @@ def conversation(body):
                     break                                   # the first message after the system ones
             if any(h is not None for h in head):
                 key = hashlib.sha256(json.dumps(head, sort_keys=True).encode()).hexdigest()[:12]
-    prompt = len(body) // BYTES_PER_TOKEN
+    prompt = int(len(body) / BYTES_PER_TOKEN)
     return key, prompt, prompt + reply
 
 
