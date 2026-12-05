@@ -35,6 +35,12 @@ CTX         = int(os.environ.get("QWEN_CTX", "0"))        # 0 = auto (largest se
 REASONING   = os.environ.get("QWEN_REASONING", "medium")     # low|medium|xhigh (GPU; see templates/)
 PORT        = 8091                                     # 8080 is taken by Colab itself
 LLAMA_TAG   = "b12966"
+# llama.cpp built by .github/workflows/llama-build.yml (release llama-<tag>-native) with native kernels for the
+# GPUs the official build only ships PTX for: P100 (sm_60), T4 (sm_75), A100 (sm_80). The driver would compile
+# that PTX at every start (~2-3 min on a T4). The official build has native code for A10 (86) and L4 (89).
+# It also keeps 2 copies for pipeline parallelism (fits next to the model on 2x T4; the default 4 doesn't).
+PREBUILT    = "https://github.com/ShubhamPhapale/colab-inference/releases/download"
+PREBUILT_CC = {"60", "75", "80"}
 REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
 TEMPLATE    = "templates/qwen3.8-27b.jinja"                # chat template both servers use
 NAME        = os.environ.get("QWEN_NAME", "")               # tailnet name qwen-<NAME>; default <platform>-<gpu>
@@ -297,41 +303,53 @@ def tensor_split(g, mtp, ub):
 
 # ----------------------------- GPU: install and launch ---------------------
 
+NATIVE = False                                    # llama-server has native kernels for this GPU
+
+
 def install_llama(cc):
-    """Official llama.cpp CUDA build. It ships PTX for sm_50..sm_90, so the NVIDIA driver
-    JIT-compiles kernels for GPUs without native code (e.g. T4 sm_75) on first use: ~1-3 min
-    once per runtime, cached in ~/.nv/ComputeCache. Falls back to a source build if the GPU
-    still isn't visible. Returns (llama-server path, LD_LIBRARY_PATH)."""
+    """llama-server for this GPU, and its LD_LIBRARY_PATH. First the build made for it (PREBUILT_CC), then
+    the official CUDA build: that one ships PTX for sm_50..sm_90, which the NVIDIA driver compiles for GPUs
+    without native code (e.g. T4 sm_75) on first use, ~2-3 min every new runtime. Last, a source build."""
+    global NATIVE
+    official = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}"
+    cudart = f"{official}/cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"   # CUDA 12.8 runtime libs
+    builds = []
+    if cc in PREBUILT_CC:
+        builds.append((f"{LLAMA_TAG}-native", [
+            f"{PREBUILT}/llama-{LLAMA_TAG}-native/llama-{LLAMA_TAG}-native-linux-x64.tar.gz", cudart]))
+    builds.append((LLAMA_TAG, [f"{official}/llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz", cudart]))
+    for name, urls in builds:
+        bin_dir = ROOT / "bin" / name
+        server = bin_dir / "llama-server"
+        ld = (f"{bin_dir}:/usr/lib64-nvidia:/usr/local/nvidia/lib64:/usr/lib/x86_64-linux-gnu:"
+              "/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", ""))
+        try:
+            if not server.exists():
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                tgz = ROOT / "bin" / "dl.tar.gz"
+                for url in urls:
+                    fetch(url, tgz)
+                    with tarfile.open(tgz) as t:
+                        for m in t.getmembers():               # flatten into bin_dir
+                            if m.isfile() or m.issym():
+                                m.name = Path(m.name).name
+                                t.extract(m, bin_dir, filter="data")
+                    tgz.unlink()
+            if sees_gpu(server, ld):
+                NATIVE = name != LLAMA_TAG
+                if NATIVE:
+                    log(f">> llama.cpp {LLAMA_TAG} with native kernels for sm_{cc}: nothing to compile at start")
+                return server, ld
+            log(f"!! llama.cpp build {name} can't see this GPU (sm_{cc})")
+        except Exception as e:
+            log(f"!! llama.cpp build {name} not available ({e})"
+                + ("; using the official build (the driver compiles its kernels on first use: ~2-3 min)"
+                   if name != LLAMA_TAG else ""))
+        shutil.rmtree(bin_dir, ignore_errors=True)          # never keep half a build
     bin_dir = ROOT / "bin" / LLAMA_TAG
     server = bin_dir / "llama-server"
-    ld = (f"{bin_dir}:/usr/lib64-nvidia:/usr/local/nvidia/lib64:/usr/lib/x86_64-linux-gnu:"
-          "/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", ""))
-    env = dict(os.environ, LD_LIBRARY_PATH=ld)
-
-    def sees_gpu():
-        out = subprocess.run([str(server), "--list-devices"], capture_output=True, text=True, env=env).stdout
-        return "CUDA" in out
-
-    if server.exists() and sees_gpu():
-        return server, ld
+    ld = f"{bin_dir}:/usr/lib64-nvidia:/usr/local/cuda/lib64:" + os.environ.get("LD_LIBRARY_PATH", "")
     bin_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        base = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}"
-        tgz = ROOT / "bin" / "dl.tar.gz"
-        for name in (f"llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                     f"cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"):
-            fetch(f"{base}/{name}", tgz)
-            with tarfile.open(tgz) as t:
-                for m in t.getmembers():                   # flatten into bin_dir
-                    if m.isfile() or m.issym():
-                        m.name = Path(m.name).name
-                        t.extract(m, bin_dir, filter="data")
-            tgz.unlink()
-        if sees_gpu():
-            return server, ld
-        log(f"!! official llama.cpp build can't see this GPU (sm_{cc})")
-    except Exception as e:
-        log(f"!! llama.cpp download failed: {e}")
     log(f">> building llama.cpp from source for sm_{cc} (slow: ~1h on 2 vCPUs)")
     src = ROOT / "src"
     if not src.exists():
@@ -339,11 +357,19 @@ def install_llama(cc):
             "https://github.com/ggml-org/llama.cpp", str(src)])
     sh(["cmake", "-S", str(src), "-B", str(src / "build"), "-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cc}",
         "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF", "-DGGML_NATIVE=OFF",
-        "-DBUILD_SHARED_LIBS=OFF", "-DCMAKE_BUILD_TYPE=Release"], stdout=subprocess.DEVNULL)
+        "-DBUILD_SHARED_LIBS=OFF", "-DGGML_SCHED_MAX_COPIES=2", "-DCMAKE_BUILD_TYPE=Release"],
+       stdout=subprocess.DEVNULL)
     sh(["cmake", "--build", str(src / "build"), f"-j{os.cpu_count() + 1}", "--target", "llama-server"],
        stdout=subprocess.DEVNULL)
     shutil.copy2(src / "build/bin/llama-server", server)
+    NATIVE = True
     return server, ld
+
+
+def sees_gpu(server, ld):
+    out = subprocess.run([str(server), "--list-devices"], capture_output=True, text=True,
+                         env=dict(os.environ, LD_LIBRARY_PATH=ld)).stdout
+    return "CUDA" in out
 
 
 def install_model(p):
@@ -355,10 +381,13 @@ def install_model(p):
         old.unlink()
     if not shutil.which("hf"):
         sh(f"{sys.executable} -m pip install -q 'huggingface_hub[hf_xet]'")
-    env = dict(os.environ)
-    if secret("HF_TOKEN"):
+    env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")   # more parallel connections: the download is the
+    if secret("HF_TOKEN"):                                    # biggest part of a start
         env["HF_TOKEN"] = secret("HF_TOKEN")
+    t0 = time.time()
     sh(["hf", "download", HF_REPO, "--include", p["file"], "--local-dir", str(path.parent)], env=env)
+    secs = time.time() - t0
+    log(f">> model downloaded in {secs:.0f} s ({p['size'] / max(secs, 1) / 1e6:.0f} MB/s)")
     return path
 
 
@@ -368,7 +397,9 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
            "-ngl", "all", "-fa", "on",
            "-c", str(ctx), "-np", str(N_SLOTS), "-kvu",     # slots share one KV pool: side requests
            "-ctk", "q8_0", "-ctv", "q8_0",                  # don't evict the agent's prompt cache
-           "-ub", str(ubatch), "-b", str(max(2048, ubatch)),
+           "-ub", str(ubatch), "-b", str(4 * ubatch if ts else max(2048, ubatch)),
+                                                            # multi-GPU (ts): 4 ubatches a batch, so GPU 0
+                                                            # reads the next while GPU 1 finishes one
            "--cache-ram", "4096",                           # host-RAM prompt cache
            "--jinja", "--reasoning-effort", REASONING,
            "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
@@ -593,12 +624,12 @@ def speed_text(data, secs):
 
 
 def self_test(proc, timeout=600):
-    """Two real ~1.5k-token requests before READY. Some allocations (e.g. cuBLAS workspaces) only
-    happen on the first request, and a config that dies there should count as a failed load. That
-    first request is also a slow warm-up, so the READY speed comes from the second one; its prompt
-    differs from the first, so the prompt cache can't skip any of it."""
+    """Real ~1.5k-token requests before READY. Some allocations (e.g. cuBLAS workspaces) only happen on
+    the first request, and a config that dies there should count as a failed load. With the official
+    build that first request also compiles kernels (~2 min on a T4), so a second one, with a different
+    prompt the cache can't skip, gives the READY speed; a native build needs only one."""
     global SPEED
-    for word in ("lorem", "ipsum"):
+    for word in ("lorem",) if NATIVE else ("lorem", "ipsum"):
         body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 128, "messages": [
             {"role": "user", "content": f"{word} " * 1400 + "\nSummarize the text above in a few lines."}]}).encode()
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={
@@ -620,7 +651,33 @@ def self_test(proc, timeout=600):
 def up(proc, timeout):
     """True once the server answers /health and passes the self-test. proc is None when start()
     could not launch anything (e.g. a vllm-tpu version failed to install)."""
-    return proc is not None and wait_healthy(proc, timeout) and self_test(proc)
+    if proc is None:
+        return False
+    t0 = time.time()
+    if not wait_healthy(proc, timeout):
+        return False
+    t1 = time.time()
+    log(f"   model loaded in {t1 - t0:.0f} s")
+    if not self_test(proc):
+        return False
+    log(f"   test request{'' if NATIVE else 's'} answered in {time.time() - t1:.0f} s")
+    return True
+
+
+def pipeline_note(server_log):
+    """On multi-GPU: whether llama.cpp could make room for pipeline parallelism (both GPUs reading a long
+    prompt at once), from the last such line of its log; None if it doesn't say."""
+    try:
+        with open(server_log, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - (1 << 20)))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    on, off = text.rfind("pipeline parallelism enabled"), text.rfind("without pipeline parallelism")
+    if on < 0 and off < 0:
+        return None
+    return (">> both GPUs read prompts together (pipeline parallelism)" if on > off else
+            ">> one GPU at a time reads prompts: no room for pipeline parallelism's buffers")
 
 
 STAMP = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z ")       # the prefix popen_stamped adds
@@ -782,6 +839,8 @@ def serve(start, attempts, p, server_log, timeout=900):
         idx += 1
     else:
         raise SystemExit(f"the server would not start with any config; see the log above ({server_log}).")
+    if attempts[idx].get("ts") and pipeline_note(server_log):
+        log(pipeline_note(server_log))
 
     ts, tailnet = start_tailnet(p["name"])
     tun, url = None, None

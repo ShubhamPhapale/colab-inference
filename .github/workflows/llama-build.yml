@@ -1,0 +1,122 @@
+# llama.cpp for the server's GPUs, published as release llama-<tag>-native; qwen_colab_server.py downloads it.
+#
+# The same build as llama.cpp's own ubuntu-cuda 12.8 release (same container, CUDA and options), except:
+#   - native kernels for P100 (sm_60), T4 (sm_75) and A100 (sm_80). The official build ships only PTX for
+#     them, which the NVIDIA driver compiles at every start: ~2-3 min on a T4, in every new Colab/Kaggle session.
+#   - GGML_SCHED_MAX_COPIES=2 instead of 4: pipeline parallelism (both GPUs of a 2x T4 reading a long prompt
+#     at once) then needs half the extra buffers, which can fit next to the model.
+# The CUDA runtime libraries still come from the official cudart-llama-<tag>-bin-ubuntu-cuda-12.8-x64 release.
+#
+# Runs when qwen_colab_server.py (its LLAMA_TAG) or this file changes on main, or by hand (Actions tab);
+# a tag that already has its release is skipped.
+name: llama.cpp native build
+
+on:
+  push:
+    branches: [main]
+    paths: [qwen_colab_server.py, .github/workflows/llama-build.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: llama-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(sed -n 's/^LLAMA_TAG *= *"\([^"]*\)".*/\1/p' qwen_colab_server.py)
+          [ -n "$tag" ] || { echo "no LLAMA_TAG in qwen_colab_server.py"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "llama-$tag-native" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release llama-$tag-native exists: nothing to build"; echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev ca-certificates
+
+      - name: llama.cpp ${{ env.TAG }}
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ env.TAG }}
+          path: llama.cpp
+
+      - name: Build
+        run: |
+          cmake -S llama.cpp -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_CUDA=ON -DGGML_CUDA_NCCL=OFF -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DCMAKE_CUDA_ARCHITECTURES="60-real;75-real;80-real" \
+            -DGGML_SCHED_MAX_COPIES=2 \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON
+          cmake --build build -j "$(nproc)"
+
+      - name: Check
+        run: |
+          cuda=$(ls build/bin/libggml-cuda.so* | head -1)
+          for sm in 60 75 80; do
+            cuobjdump --list-elf "$cuda" | grep -q "sm_$sm" || { echo "no native sm_$sm code"; exit 1; }
+          done
+          grep -q '^GGML_SCHED_MAX_COPIES:STRING=2$' build/CMakeCache.txt
+          test -x build/bin/llama-server
+          echo "sm_60, sm_75, sm_80 native; GGML_SCHED_MAX_COPIES=2"
+
+      - name: Pack
+        run: |
+          {
+            echo "llama.cpp $TAG, built by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "CUDA 12.8.2 (nvidia/cuda:12.8.2-devel-ubuntu24.04); native sm_60, sm_75, sm_80; GGML_SCHED_MAX_COPIES=2"
+            echo "Runtime libraries: cudart-llama-$TAG-bin-ubuntu-cuda-12.8-x64.tar.gz from the llama.cpp release"
+          } > build/bin/BUILD.txt
+          cp llama.cpp/LICENSE build/bin/LICENSE
+          tar -czf "llama-$TAG-native-linux-x64.tar.gz" -C build/bin .
+          ls -la "llama-$TAG-native-linux-x64.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-native
+          path: llama-${{ env.TAG }}-native-linux-x64.tar.gz
+          retention-days: 3
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: llama-native
+      - run: |
+          gh release create "llama-$TAG-native" "llama-$TAG-native-linux-x64.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "llama.cpp $TAG, native kernels for P100, T4, A100" \
+            --notes "Built from llama.cpp $TAG by .github/workflows/llama-build.yml: llama.cpp's own CUDA 12.8 release build, with native sm_60/sm_75/sm_80 kernels (no compiling at start) and GGML_SCHED_MAX_COPIES=2. Used by qwen_colab_server.py; runtime libraries come from the official cudart-llama-$TAG-bin-ubuntu-cuda-12.8-x64 release."

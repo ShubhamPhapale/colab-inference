@@ -193,3 +193,92 @@ def test_a_server_on_the_tailnet_leaves_ngrok_alone(tmp_path, monkeypatch):
         server.serve(lambda a: Proc(), [dict(ctx=49152, mtp=True)],
                      dict(quant="IQ3_XS", name="qwen-colab-t4"), tmp_path / "llama-server.log")
     assert "ngrok URL is left for a Kaggle server" in (tmp_path / "supervisor.log").read_text()
+
+
+# ----------------------------- llama.cpp build, batch, self-test ------------------
+
+def _tarball(path, files):
+    import io, tarfile
+    with tarfile.open(path, "w:gz") as t:
+        for name, data in files.items():
+            info = tarfile.TarInfo("./" + name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+
+
+@pytest.fixture
+def llama_env(tmp_path, monkeypatch):
+    """install_llama with fetch() serving tarballs from `available` (url part -> files) and a GPU that every
+    llama-server sees; returns the list of fetched URLs."""
+    monkeypatch.setattr(server, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(server, "ROOT", tmp_path)
+    monkeypatch.setattr(server, "NATIVE", False)
+    fetched, available = [], {}
+    def fetch(url, dest):
+        fetched.append(url)
+        for part, files in available.items():
+            if part in url:
+                _tarball(dest, files)
+                return
+        raise server.subprocess.CalledProcessError(22, ["curl", url])      # 404
+    monkeypatch.setattr(server, "fetch", fetch)
+    monkeypatch.setattr(server, "sees_gpu", lambda srv, ld: srv.exists())
+    return fetched, available
+
+
+def test_a_t4_gets_the_native_build(llama_env, tmp_path):
+    fetched, available = llama_env
+    available.update({"-native-linux": {"llama-server": b"native", "libggml-cuda.so": b"x"},
+                      "cudart-llama": {"libcudart.so.12": b"rt"}})
+    srv, ld = server.install_llama("75")
+    assert srv == tmp_path / "bin" / f"{server.LLAMA_TAG}-native" / "llama-server" and srv.read_bytes() == b"native"
+    assert (srv.parent / "libcudart.so.12").exists() and server.NATIVE
+    assert fetched[0].startswith(server.PREBUILT) and not any("bin-ubuntu-cuda" in u and "cudart" not in u for u in fetched)
+
+
+def test_without_the_native_release_the_official_build_is_used(llama_env, tmp_path):
+    fetched, available = llama_env
+    available.update({"bin-ubuntu-cuda-12.8-x64.tar.gz": {"llama-server": b"official"}})   # no -native release
+    srv, _ = server.install_llama("75")
+    assert srv.read_bytes() == b"official" and not server.NATIVE
+    assert not (tmp_path / "bin" / f"{server.LLAMA_TAG}-native").exists()                # no half build kept
+    assert "official build" in (tmp_path / "supervisor.log").read_text()
+
+
+def test_a_gpu_with_native_official_code_skips_the_native_build(llama_env):
+    fetched, available = llama_env
+    available.update({"bin-ubuntu-cuda-12.8-x64.tar.gz": {"llama-server": b"official"}})
+    server.install_llama("89")                                                           # L4
+    assert not any(u.startswith(server.PREBUILT) for u in fetched)
+
+
+def test_multi_gpu_batches_several_ubatches_so_both_gpus_work():
+    one = server.server_cmd("s", "m", 49152, True, 2048)
+    two = server.server_cmd("s", "m", 131072, True, 2048, ts="15.2,11.5")
+    assert one[one.index("-b") + 1] == "2048" and two[two.index("-b") + 1] == "8192"
+
+
+@pytest.mark.parametrize("native, requests", [(True, 1), (False, 2)])
+def test_self_test_needs_one_request_when_nothing_is_compiled(monkeypatch, native, requests):
+    import io, json
+    monkeypatch.setattr(server, "NATIVE", native)
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    sent = []
+    def urlopen(req, timeout):
+        sent.append(req)
+        return io.BytesIO(json.dumps({"timings": {"prompt_per_second": 240, "predicted_per_second": 10}}).encode())
+    monkeypatch.setattr(server.urllib.request, "urlopen", urlopen)
+    class Proc:
+        def poll(self):
+            return None
+    assert server.self_test(Proc()) and len(sent) == requests
+
+
+def test_pipeline_note_reads_the_last_attempt(tmp_path):
+    log = tmp_path / "llama-server.log"
+    log.write_text("W sched_reserve: compute buffer allocation failed, retrying without pipeline parallelism\n")
+    assert "one GPU at a time" in server.pipeline_note(log)
+    with open(log, "a") as f:
+        f.write("I sched_reserve: pipeline parallelism enabled\n")                     # a later start
+    assert "both GPUs" in server.pipeline_note(log)
+    assert server.pipeline_note(tmp_path / "none.log") is None
