@@ -110,7 +110,7 @@ function _QwenHello($Port) {
     } catch { return $null }
 }
 function _QwenRoute {   # point this launch at the local router (qwen-router.py), started if needed. It sends each
-                        # conversation to the server that has it cached, new ones (subagents too) to the idle server,
+                        # session to a home server and tells it that server's exact context; subagents go where there is room,
                         # and never more to a server than fits. $env:QWEN_ROUTER='0': straight to one server.
     param([string]$client = '')   # pi, claude, codex, opencode; others: a client the router knows nothing about
     $py = _QwenPython
@@ -133,7 +133,7 @@ function _QwenRoute {   # point this launch at the local router (qwen-router.py)
             try { $l = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "http://127.0.0.1:$port/router/launch?server=$env:QWEN_SERVER&client=$client").Content.Trim() } catch {}
             $lid, $home, $lctx = "$l" -split ' ', 3
             if ($lid -and $lid -ne '-') {
-                Write-Host "qwen: this session on $home, context $lctx (servers: $names; subagents go to whichever is free)"
+                Write-Host "qwen: this session on $home, context $lctx (servers: $names)"
                 return [pscustomobject]@{ Context = [int]$lctx; Name = $home; Url = "http://127.0.0.1:$port/l/$lid"; Launch = $lid; Port = $port }
             }
             $ctx = if ($env:QWEN_CTX) { [int]$env:QWEN_CTX } else { 49152 }

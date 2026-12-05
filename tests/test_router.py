@@ -343,9 +343,9 @@ def test_a_subagent_goes_to_the_idle_server_and_an_ended_launch_frees_its_home(t
         big = "x" * 30000
         l1, home1, _ = await get(port, "/router/launch?client=pi")
         assert (await ask(port, chat("main " + big), f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
-        # a subagent of that launch: a new conversation, and the T4 is idle
+        # a subagent of that launch: it was told 131k, so it stays on Kaggle though the T4 is idle
         assert (await ask(port, chat("subagent task " + big, system="You are pi. You are a delegated agent."),
-                          f"/l/{l1}/v1/chat/completions")).endswith(b"from colab")
+                          f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
         await get(port, f"/router/done?launch={l1}")
         l2, home2, _ = await get(port, "/router/launch")
         assert home2 == "public"                                           # kaggle's launch ended
@@ -396,8 +396,8 @@ def test_the_session_stays_home_after_it_compacts_while_subagents_go_to_the_free
         assert (await ask(port, chat("main " + big), url)).endswith(b"from kaggle")
         # pi compacted: same system prompt, a summary as the first message -> still home, though colab is idle
         assert (await ask(port, chat("Summary of the conversation so far: ... " + big), url)).endswith(b"from kaggle")
-        # a subagent: its own system prompt -> the free server
-        assert (await ask(port, chat("subtask " + big, system="You are pi. You are a delegated agent."), url)).endswith(b"from colab")
+        # a subagent: its own system prompt, a new conversation; told 131k, so not the 49k T4
+        assert (await ask(port, chat("subtask " + big, system="You are pi. You are a delegated agent."), url)).endswith(b"from kaggle")
         front.close()
     asyncio.run(run())
     assert "the session again (compacted?)" in quiet.read_text()
@@ -567,28 +567,21 @@ def test_any_number_of_servers(tmp_path):
     asyncio.run(run())
 
 
-def test_subagents_of_clients_other_than_pi_only_go_to_servers_as_large_as_home(tmp_path):
+def test_subagents_only_go_to_servers_as_large_as_their_sessions_home(tmp_path):
     async def run():
         kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
         rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
                                                 ("qwen-colab-t4", colab.url, 49152, 2))
         big, sub = "x" * 30000, "subtask " + "y" * 9000
-        got = {}
-        for client in ("claude", "pi"):
-            lid, home, _ = await get(port, f"/router/launch?client={client}")
-            assert home == "public"
-            url = f"/l/{lid}/v1/chat/completions"
-            await ask(port, chat(f"{client} main " + big), url)
-            got[client] = await ask(port, chat(sub, system=f"{client} subagent"), url)
-            await get(port, f"/router/done?launch={lid}")
-        assert got["claude"].endswith(b"from kaggle")    # it would assume 131k on the T4
-        assert got["pi"].endswith(b"from colab")         # pi compacts if it outgrows the T4
-        # a Claude Code session on the T4: its subagents may still go to the bigger kaggle
-        l1, h1, _ = await get(port, "/router/launch?client=claude")
-        l2, h2, _ = await get(port, "/router/launch?client=codex")
+        l1, h1, _ = await get(port, "/router/launch?client=pi")
+        l2, h2, _ = await get(port, "/router/launch?client=claude")
         assert (h1, h2) == ("public", "qwen-colab-t4")
-        await ask(port, chat("claude main " + big), f"/l/{l1}/v1/chat/completions")
-        await ask(port, chat("codex main " + big), f"/l/{l2}/v1/chat/completions")
-        assert (await ask(port, chat(sub, system="codex subagent"), f"/l/{l2}/v1/chat/completions")).endswith(b"from kaggle")
+        await ask(port, chat("pi main " + big), f"/l/{l1}/v1/chat/completions")
+        await ask(port, chat("claude main " + big), f"/l/{l2}/v1/chat/completions")
+        # the Kaggle session's subagent stays on Kaggle (it was told 131k), though the T4 is idle
+        assert (await ask(port, chat(sub, system="pi subagent"), f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
+        # the T4 session's subagent may go to the larger Kaggle: here the T4 has no room beside its session
+        rt.conversations[router.conversation(chat("claude main " + big))[0]]["tokens"] = 45000
+        assert (await ask(port, chat(sub, system="claude subagent"), f"/l/{l2}/v1/chat/completions")).endswith(b"from kaggle")
         front.close()
     asyncio.run(run())

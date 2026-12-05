@@ -44,7 +44,8 @@ again once; connections to tailnet servers use 1000-byte segments (QWEN_RELAY_MS
 mobile networks drop full-size packets. One line per request goes to ~/.config/colab-qwen/router.log.
 
 GET /router/launch?server=<name>&client=<pi|claude|codex|opencode|...>: "<launch> <home server> <its
-context>"; the subagents of a client other than pi only go to servers at least that large; GET /router/done?launch=<id>
+context>"; the launch's subagents only go to servers at least that large (clients give a subagent
+the session's context); client is for the log; GET /router/done?launch=<id>
 when that client exits. It runs until GET /router/quit (or a reboot); idle, it sends nothing.
 GET /router/hello?server=<name>:
 "<version> <context> <servers>", the smallest context among the servers (whose name contains
@@ -58,7 +59,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "11"
+VERSION = "12"
 PORT = int(os.environ.get("QWEN_ROUTER_PORT", "18091"))
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CFG = Path.home() / ".config" / "colab-qwen"
@@ -70,9 +71,6 @@ REFRESH_EVERY = 300                   # while requests come in; also when a shor
 HELLO_REFRESH = 30                    # a starting shortcut re-checks the servers if the list is older
 ACTIVE_WINDOW = 20 * 60               # a conversation counts as active this long after its last request
 NEW_SESSION = 24000                   # room a new agent session needs: its first prompt (~13k for pi) and a reply
-OWN_CONTEXT = {"pi"}                  # clients whose subagents may run on a smaller server than their session's:
-                                      # pi compacts on the server's "exceeds the available context" error; others
-                                      # (Claude Code, Codex, opencode) give each subagent the session's context
 SUBAGENT_WINDOW = 180                 # a launch's other conversations (subagents): done once quiet this long
 AGENT_TOKENS = 2000                   # smaller ones (titles, summaries) don't count as a session on a server
 FORGET_AFTER = 6 * 3600               # then its server is forgotten too
@@ -488,7 +486,7 @@ class Router:
                     # never to a server too small for it while a bigger one is up (e.g. pi's compaction
                     # summary: the whole history as text, with a system prompt of its own)
                     big = [s for s in live if s.ctx >= est] or live
-                    if launch and launch.get("client") not in OWN_CONTEXT:   # it assumes its home's context
+                    if launch:   # a launch's subagents get the context its client was told: never a smaller server
                         big = [s for s in big if s.ctx >= launch.get("ctx", 0)] or ([lhome] if lhome in live else big)
                     room = [s for s in big if s.fits(est)]
                     # first a server where it fits beside what is cached there (so no other conversation

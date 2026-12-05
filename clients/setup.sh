@@ -33,7 +33,7 @@ fi
 URL="${URL%/}"; URL="${URL%/v1}"; URL="${URL%/}"
 case "$URL" in http://*|https://*) ;; *) URL="https://$URL" ;; esac
 
-backup() { [ -f "$1" ] && cp "$1" "$1.bak.$(date +%s)" && echo "backed up $1" || true; }
+backup() { [ -s "$1" ] && cp "$1" "$1.bak.$(date +%s)" && echo "backed up $1" || true; }
 
 # 1) key + URL in a private env file, and the client configs the shortcuts pass to each launch
 ( umask 077; cat > "$CFG/env" <<ENV
@@ -77,13 +77,16 @@ _qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> 
     echo "qwen: no server answered${QWEN_SERVER:+ matching '$QWEN_SERVER'}; trying $QWEN_PICK_URL" >&2
   fi
 }
+_qwen_python() {  # a python3 that runs (a fresh Mac's /usr/bin/python3 only offers to install the developer tools)
+  python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1
+}
 _qwen_hello() { curl -s -m 30 "http://127.0.0.1:$1/router/hello?server=${QWEN_SERVER:-}" 2>/dev/null; }
 _qwen_route() {  # this launch's home server, through the local router (qwen-router.py, started if needed)
                  # -> QWEN_PICK_URL, QWEN_PICK_CTX (that server's exact context), QWEN_PICK_NAME, QWEN_LAUNCH.
-                 # The session runs on its home; subagents go to whichever server is free. QWEN_ROUTER=0: direct.
+                 # The session runs there; its subagents on servers at least as large. QWEN_ROUTER=0: direct.
   local port=${QWEN_ROUTER_PORT:-18091} want r ver ctx names lid home i=0
   QWEN_LAUNCH=
-  if [ "${QWEN_ROUTER:-${QWEN_RELAY:-1}}" != 0 ] && command -v python3 >/dev/null 2>&1; then
+  if [ "${QWEN_ROUTER:-${QWEN_RELAY:-1}}" != 0 ] && _qwen_python; then
     want=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' ~/.config/colab-qwen/qwen-router.py 2>/dev/null)
     r=$(_qwen_hello "$port")
     if [ "${r%% *}" != "$want" ]; then
@@ -96,7 +99,7 @@ _qwen_route() {  # this launch's home server, through the local router (qwen-rou
       read -r lid home ctx <<< "$(curl -s -m 30 "http://127.0.0.1:$port/router/launch?server=${QWEN_SERVER:-}&client=${1:-}")"
       if [ -n "$lid" ] && [ "$lid" != - ]; then
         QWEN_LAUNCH=$lid; QWEN_PICK_URL=http://127.0.0.1:$port/l/$lid; QWEN_PICK_NAME=$home; QWEN_PICK_CTX=$ctx
-        echo "qwen: this session on $home, context $ctx (servers: $names; subagents go to whichever is free)" >&2
+        echo "qwen: this session on $home, context $ctx (servers: $names)" >&2
       else
         QWEN_PICK_URL=http://127.0.0.1:$port${QWEN_SERVER:+/s/$QWEN_SERVER}; QWEN_PICK_NAME=router
         QWEN_PICK_CTX=${QWEN_CTX:-49152}
@@ -187,5 +190,10 @@ echo "  qpi         # pi on the best server (plain 'pi' unchanged)"
 echo "  qrun <cmd>  # any other client: <cmd> gets QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL and QWEN_CTX"
 echo "  qurl <url>  # notebook printed a different URL (Cloudflare fallback)? point everything at it"
 echo "  QWEN_SERVER=t4 qclaude uses only servers whose name contains t4."
-echo "  With python3, every launch goes through one local router: a conversation stays on the server that has it"
-echo "  cached, new ones (subagents too) go to the idle server, and it moves only if its server dies."
+if python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+  echo "  Every launch goes through one local router (python3): each session gets a home server and is told its"
+  echo "  exact context, every conversation stays on the server that has it cached, subagents go where there is room."
+else
+  echo "  No python3 (3.8+) found: the shortcuts connect straight to the largest server, without the router."
+  echo "  For the router: macOS: xcode-select --install (or brew install python); Linux: your package manager."
+fi
