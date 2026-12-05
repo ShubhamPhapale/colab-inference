@@ -36,11 +36,12 @@ REASONING   = os.environ.get("QWEN_REASONING", "medium")     # low|medium|xhigh 
 PORT        = 8091                                     # 8080 is taken by Colab itself
 LLAMA_TAG   = "b12966"
 # llama.cpp built by .github/workflows/llama-build.yml (release llama-<tag>-native) with native kernels for the
-# GPUs the official build only ships PTX for: P100 (sm_60), T4 (sm_75), A100 (sm_80). The driver would compile
-# that PTX at every start (~2-3 min on a T4). The official build has native code for A10 (86) and L4 (89).
+# T4 (sm_75), for which the official build only ships PTX: the driver would compile it at every start (~2-3 min).
+# (The official build also has only PTX for P100 sm_60 and A100 sm_80; add them to the workflow if ever used. It
+# has native code for A10 sm_86 and L4 sm_89.)
 # It also keeps 2 copies for pipeline parallelism (fits next to the model on 2x T4; the default 4 doesn't).
 PREBUILT    = "https://github.com/ShubhamPhapale/colab-inference/releases/download"
-PREBUILT_CC = {"60", "75", "80"}
+PREBUILT_CC = {"75"}
 REPO_RAW    = "https://raw.githubusercontent.com/ShubhamPhapale/colab-inference/main"
 TEMPLATE    = "templates/qwen3.8-27b.jinja"                # chat template both servers use
 NAME        = os.environ.get("QWEN_NAME", "")               # tailnet name qwen-<NAME>; default <platform>-<gpu>
