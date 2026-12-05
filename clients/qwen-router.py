@@ -11,29 +11,35 @@ Servers: every online qwen-* machine on your tailnet, plus the public URL (COLAB
 ~/.config/colab-qwen/env). Checked when a shortcut starts, when a server stops answering, and every
 5 min while requests come in: never while idle, so it doesn't use up free ngrok's request quota.
 
-Each client launch (qpi, qclaude, ...) first gets a home server: the one with the fewest launches
-on it, then the larger (GET /router/launch). The launch is told that server's exact context and
-talks to /l/<launch>/...; its first agent-sized conversation (the session itself) runs on its home.
+Each client launch (qpi, qclaude, ...) first gets a home server (GET /router/launch): one with room
+for a new session beside the conversations cached there, then the one with the fewest sessions on
+it, then the one with the most free room. With two empty servers, the first launch gets the larger
+and the second the other. The launch is told that server's exact context and
+talks to /l/<launch>/...; its first agent-sized conversation (the session itself) runs on its home,
+and so does any later one with the same system prompt (the session after it compacted).
 
 Each request is routed by its conversation: the system prompt plus the first message, which stay
 the same for every turn of a conversation, and differ between conversations and subagents.
   - A known conversation goes back to its server, so the server reuses its cached prompt and only
     reads the new turn. It waits there while that server is full, and moves only if that server
     dies (the new server then reads the whole conversation once).
-  - A new conversation goes, among the servers with room right now, to the one with the fewest
-    sessions active on it in the last 20 min (so a subagent lands on an idle server), then to the one
+  - A new conversation (a subagent) goes, among the servers with room right now, first to one where
+    it fits beside the conversations cached there (so none of them loses its cache), then to the one
+    with the fewest sessions active on it (a session: 20 min; a subagent: 3 min), then to the one
     whose memory would be least full with it.
   - A llama.cpp server gets a request only while the requests it is running plus this one fit in
-    its context (estimated from the request size); together they would overflow its shared memory,
+    its context; together they would overflow its shared memory,
     and it would fail all of them and drop their caches. A request waits up to 4 min for room,
-    then gets 503 and the client retries.
+    then gets 503 and the client retries. Sizes come from the servers' own token counts (llama.cpp
+    reports them with each answer; the log shows them as "server cache N reused, M read").
 Request bodies are passed on byte for byte, so the servers' prompt caches see exactly what the
 client sent. /s/<name>/... (e.g. http://127.0.0.1:18091/s/t4/v1) uses only servers whose name
 contains <name>.
 
-A request that its server refuses as longer than its context (a subagent on a smaller server than
-its launch's) goes to a bigger server, and its conversation stays there; with none bigger, the
-client gets the error (pi then compacts). Also: a request whose server closes without answering (the request never fully arrived) is sent
+A conversation never moves for being long: a subagent on a smaller server than its launch's that
+outgrows it gets the server's "exceeds the available context" error, and the client compacts (pi
+does), so the other server's caches are left alone. Also: a request whose server closes without
+answering (the request never fully arrived) is sent
 again once; connections to tailnet servers use 1000-byte segments (QWEN_RELAY_MSS), because some
 mobile networks drop full-size packets. One line per request goes to ~/.config/colab-qwen/router.log.
 
@@ -45,13 +51,13 @@ GET /router/hello?server=<name>:
 as JSON. GET /router/quit: stop taking connections, finish what is in flight, exit.
 Python 3.8+, standard library only.
 """
-import argparse, asyncio, hashlib, json, os, re, secrets, shutil, signal, socket, ssl, subprocess, time, traceback
+import argparse, asyncio, collections, hashlib, json, os, re, secrets, shutil, signal, socket, ssl, subprocess, time, traceback
 import urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "4"
+VERSION = "9"
 PORT = int(os.environ.get("QWEN_ROUTER_PORT", "18091"))
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CFG = Path.home() / ".config" / "colab-qwen"
@@ -62,6 +68,8 @@ CONNECT_TIMEOUT = 8                   # seconds before a server counts as not an
 REFRESH_EVERY = 300                   # while requests come in; also when a shortcut starts or a server dies
 HELLO_REFRESH = 30                    # a starting shortcut re-checks the servers if the list is older
 ACTIVE_WINDOW = 20 * 60               # a conversation counts as active this long after its last request
+NEW_SESSION = 24000                   # room a new agent session needs: its first prompt (~13k for pi) and a reply
+SUBAGENT_WINDOW = 180                 # a launch's other conversations (subagents): done once quiet this long
 AGENT_TOKENS = 2000                   # smaller ones (titles, summaries) don't count as a session on a server
 FORGET_AFTER = 6 * 3600               # then its server is forgotten too
 QUEUE_MAX = 240                       # longest wait for room on a server
@@ -93,11 +101,12 @@ TLS = tls_context()
 # ----------------------------- conversations -------------------------------
 
 def conversation(body):
-    """(key, prompt tokens, tokens with the reply) of a request body, estimated from its size. key
-    identifies the conversation (system prompt plus first message), or is None for anything that
-    isn't a chat request."""
+    """(key, system, prompt tokens, tokens with the reply) of a request body, sizes estimated from its
+    length. key identifies the conversation (system prompt plus first message), system the system
+    prompt alone (the same for a session before and after it compacts; a subagent's differs); both are
+    None for anything that isn't a chat request."""
     reply = DEFAULT_REPLY
-    key = None
+    key = system = None
     try:
         j = json.loads(body)
     except (ValueError, UnicodeDecodeError):
@@ -117,8 +126,11 @@ def conversation(body):
                     break                                   # the first message after the system ones
             if any(h is not None for h in head):
                 key = hashlib.sha256(json.dumps(head, sort_keys=True).encode()).hexdigest()[:12]
+                sys_part = head[:-1] if head and isinstance(head[-1], dict) and head[-1].get("role") not in (
+                    "system", "developer") else head
+                system = hashlib.sha256(json.dumps(sys_part, sort_keys=True).encode()).hexdigest()[:12]
     prompt = int(len(body) / BYTES_PER_TOKEN)
-    return key, prompt, prompt + reply
+    return key, system, prompt, prompt + reply
 
 
 # ----------------------------- servers -------------------------------------
@@ -254,15 +266,6 @@ class Unreachable(Exception):
     """The server could not be connected to."""
 
 
-class Outgrown(Exception):
-    """The server refused the request as longer than its context; .raw is its answer, for the client."""
-    def __init__(self, raw):
-        super().__init__("too long")
-        self.raw = raw
-
-
-OVERFLOW = re.compile(rb"exceed_context_size|exceeds the available context|maximum context length")
-
 
 async def read_request(reader, writer):
     """(method, target, headers, body) of the next request, or None if the client closed."""
@@ -304,6 +307,7 @@ class Router:
         self.servers = {}                                   # name -> Server
         self.conversations = {}                             # key -> {"server": name, "used": time, ...}
         self.launches = {}                                  # id -> {"server", "ctx", "pin", "main", "used"}
+        self.ratios = collections.deque(maxlen=20)          # bytes per token the servers counted lately
         self.changed = asyncio.Condition()
         self.refreshing, self.refreshed = None, 0.0
         self.next_id, self.closing = 0, False
@@ -365,8 +369,12 @@ class Router:
             self.changed.notify_all()
 
     def recent(self, srv, but=None):
-        cutoff = time.time() - ACTIVE_WINDOW
-        return [c for k, c in self.conversations.items() if c["server"] == srv.name and c["used"] > cutoff and k != but]
+        """Conversations active on srv lately, but not those of a launch that has ended; a launch's other
+        conversations (subagents) only while they are in use."""
+        now = time.time()
+        return [c for k, c in self.conversations.items() if c["server"] == srv.name and k != but
+                and c["used"] > now - (SUBAGENT_WINDOW if c.get("launch") and not c.get("main") else ACTIVE_WINDOW)
+                and not self.launches.get(c.get("launch"), {}).get("ended")]
 
     def sessions(self, srv, but=None):
         """Agent-sized conversations active on srv lately (a session, a subagent)."""
@@ -377,23 +385,53 @@ class Router:
         cutoff = time.time() - ACTIVE_WINDOW
         return sum(1 for l in self.launches.values() if l["server"] == srv.name and l["used"] > cutoff)
 
+    def occupants(self, srv):
+        """Sessions on srv: launches running there (also before their first request), plus other
+        agent-sized conversations active there (subagents in use, clients that don't use launches)."""
+        return self.launched(srv) + sum(1 for c in self.recent(srv)
+                                        if c.get("prompt", 0) >= AGENT_TOKENS and not c.get("main"))
+
     async def launch(self, pin=""):
-        """A home server for a new client launch: the one with the fewest launches and sessions on it,
-        then the larger. Its main conversation will run there, and the client is told its exact context.
+        """A home server for a new client launch: first one with room for a new session beside what is
+        cached there (no other session loses its cache), then the one with the fewest sessions on it (see
+        occupants), then the one with the most free room (its context less what its conversations hold). Its main conversation will run there, and the client is told its exact context.
         Returns (id, Server) or (None, None) if no server answers."""
         if time.monotonic() - self.refreshed > HELLO_REFRESH:
             await self.refresh()
         live = [s for s in self.servers.values() if s.healthy and pin in s.name]
         if not live:
             return None, None
-        home = min(live, key=lambda s: (self.launched(s), self.sessions(s), -s.ctx, s.name))
+        home = min(live, key=lambda s: (self.load(s) + NEW_SESSION > s.ctx, self.occupants(s),
+                                        self.load(s) - s.ctx, s.name))
         lid = secrets.token_hex(4)
         now = time.time()
         self.launches[lid] = {"server": home.name, "ctx": home.ctx, "pin": pin, "main": None, "used": now, "seen": now}
         self.save_state()
         log(f"launch {lid}: home {home.name}, context {home.ctx} ("
-            + ", ".join(f"{s.name} {self.launched(s) - (s is home)} launches" for s in live) + ")")
+            + ", ".join(f"{s.name} {self.occupants(s) - (s is home)} sessions {self.load(s) // 1000}k/{s.ctx // 1000}k"
+                        for s in live) + ")")
         return lid, home
+
+    def estimate(self, key, size):
+        """Prompt tokens of a request of `size` bytes. A known conversation: the server's own count of its
+        last turn, plus what was added since at the cautious BYTES_PER_TOKEN. A new one: at the fewest bytes
+        per token the servers counted lately, less 20% (never fewer than BYTES_PER_TOKEN)."""
+        conv = self.conversations.get(key) if key else None
+        if conv and conv.get("real") and size >= conv.get("bytes", 0):
+            return conv["real"] + int((size - conv["bytes"]) / BYTES_PER_TOKEN)
+        ratio = max(BYTES_PER_TOKEN, 0.8 * min(self.ratios)) if self.ratios else BYTES_PER_TOKEN
+        return int(size / ratio)
+
+    def counted(self, key, size, real):
+        """The server counted `real` = (prompt tokens, tokens written) for this conversation's request."""
+        prompt, wrote = real
+        if prompt <= 0:
+            return
+        if size >= 2000:
+            self.ratios.append(size / prompt)
+        conv = self.conversations.get(key) if key else None
+        if conv:
+            conv.update(real=prompt, bytes=size, tokens=prompt + wrote)
 
     def load(self, srv, but=None):
         """Tokens of the conversations active on srv lately: what its memory is holding for them."""
@@ -404,7 +442,7 @@ class Router:
         return min(ctxs) if ctxs else 0
 
     # --- choosing a server ---
-    async def take(self, key, est, pin, keyless_get=False, prompt=0, launch=None):
+    async def take(self, key, est, pin, keyless_get=False, prompt=0, launch=None, system=None, lid=None):
         """Reserve room for this request on a server: (Server, request id), or (None, reason)."""
         deadline = time.monotonic() + QUEUE_MAX
         refreshed = False
@@ -426,8 +464,10 @@ class Router:
                 conv = self.conversations.get(key) if key else None
                 home = self.servers.get(conv["server"]) if conv else None
                 lhome = self.servers.get(launch["server"]) if launch else None
-                main = (launch is not None and not conv and launch.get("main") is None
-                        and prompt >= AGENT_TOKENS and lhome in live)
+                # the launch's session: its first agent-sized conversation, and later ones with the same
+                # system prompt (the session after it compacted); subagents have a system prompt of their own
+                main = (launch is not None and not conv and lhome in live and prompt >= AGENT_TOKENS
+                        and (launch.get("main") is None or (system and launch.get("system") == system)))
                 if keyless_get:                             # e.g. GET /v1/models: its launch's server, or the smallest
                     target = lhome if lhome in live else min(live, key=lambda s: (s.ctx, s.name))
                 elif home in live:                          # its cache is there: wait for room, don't move
@@ -435,13 +475,17 @@ class Router:
                 elif main:                                  # a launch's first session: on its home server,
                     target = lhome if lhome.fits(est) else None   # whose exact context the client was told
                     if target:
-                        launch["main"] = key
-                        log(f"{key}: main conversation of its launch -> {target.name} (its home)")
+                        again = launch.get("main") is not None
+                        launch.update(main=key, system=system)
+                        log(f"{key}: {'the session again (compacted?)' if again else 'main conversation'}"
+                            f" of its launch -> {target.name} (its home)")
                 else:
                     room = [s for s in live if s.fits(est)]
-                    # the server with the fewest sessions on it lately, then the one whose memory
-                    # would be least full with it (relative to its size)
-                    target = min(room, key=lambda s: (self.sessions(s, key), (self.load(s, key) + est) / s.ctx,
+                    # first a server where it fits beside what is cached there (so no other conversation
+                    # loses its cache), then the one with the fewest sessions on it lately, then the one
+                    # whose memory would be least full with it (relative to its size)
+                    target = min(room, key=lambda s: (self.load(s, key) + est > s.ctx, self.sessions(s, key),
+                                                      (self.load(s, key) + est) / s.ctx,
                                                       len(s.inflight), -s.ctx, s.name), default=None)
                     if target and key:
                         why = ", ".join(f"{s.name} {self.sessions(s, key)} sessions"
@@ -455,8 +499,12 @@ class Router:
                     self.next_id += 1
                     target.inflight[self.next_id] = est
                     if key:
-                        self.conversations[key] = {"server": target.name, "used": time.time(),
-                                                   "prompt": prompt, "tokens": est}
+                        rec = dict(conv or {}, server=target.name, used=time.time(), prompt=prompt, tokens=est)
+                        if lid and not rec.get("launch"):
+                            rec["launch"] = lid
+                        if main:
+                            rec["main"] = True
+                        self.conversations[key] = rec
                         if not conv or conv["server"] != target.name:
                             self.save_state()
                     return target, self.next_id
@@ -513,19 +561,8 @@ class Router:
             status = int(status_line.split(" ")[1])
             keep = [l for l in hl if l and l.split(":", 1)[0].strip().lower() not in ("connection", "keep-alive")]
             out = ("\r\n".join([status_line] + keep + ["Connection: close"]) + "\r\n\r\n").encode("latin-1")
-            if status == 400:                               # "too long for this server"? then another may take it
-                length = [l.split(":", 1)[1] for l in hl if l.lower().startswith("content-length:")]
-                try:
-                    err = await (r.readexactly(int(length[0])) if length else r.read(1 << 20))
-                except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
-                    raise NoAnswer(type(e).__name__) from None
-                if OVERFLOW.search(err):
-                    raise Outgrown(out + err)
-                client_w.write(out + err)
-                await client_w.drain()
-                return status, len(err), "done"
             client_w.write(out)
-            down = 0
+            down, tail = 0, b""
             gone = asyncio.ensure_future(client_r.read(1))    # the client hanging up (e.g. Esc in pi)
             try:                                            # from here on, never retried: the client has part of it
                 while True:
@@ -533,15 +570,23 @@ class Router:
                     await asyncio.wait({chunk, gone}, return_when=asyncio.FIRST_COMPLETED)
                     if not chunk.done():
                         chunk.cancel()
-                        return status, down, "closed by client"
+                        return status, down, "closed by client", None
                     data = chunk.result()
                     if not data:
-                        return status, down, "done"
+                        cached = re.findall(rb'"cache_n":\s*(\d+)', tail)
+                        read = re.findall(rb'"prompt_n":\s*(\d+)', tail)
+                        wrote = re.findall(rb'"predicted_n":\s*(\d+)', tail)
+                        how, real = "done", None
+                        if cached and read:                 # what the server reused vs had to read
+                            how += f", server cache {int(cached[-1])} reused, {int(read[-1])} read"
+                            real = (int(cached[-1]) + int(read[-1]), int(wrote[-1]) if wrote else 0)
+                        return status, down, how, real
                     down += len(data)
+                    tail = (tail + data)[-4096:]
                     client_w.write(data)
                     await client_w.drain()
             except (ConnectionError, OSError) as e:
-                return status, down, f"connection lost ({type(e).__name__})"
+                return status, down, f"connection lost ({type(e).__name__})", None
             finally:
                 gone.cancel()
         finally:
@@ -558,10 +603,11 @@ class Router:
             if path.startswith("/router/"):
                 await self.control(path, target, client_w)
                 return
-            pin, launch = "", None
+            pin, launch, lid = "", None, None
             m = re.match(r"/l/([0-9a-f]+)(/.*)$", target)        # a launch: see launch()
             if m:
-                launch, target = self.launches.get(m.group(1)), m.group(2)
+                lid, target = m.group(1), m.group(2)
+                launch = self.launches.get(lid)
                 if launch:
                     pin = launch.get("pin", "")
                     launch["seen"] = time.time()
@@ -570,12 +616,14 @@ class Router:
             m = re.match(r"/s/([^/]+)(/.*)$", target)
             if m:
                 pin, target = urllib.parse.unquote(m.group(1)), m.group(2)
-            key, prompt, est = conversation(body) if body else (None, 0, 0)
+            key, system, prompt, est = conversation(body) if body else (None, None, 0, 0)
+            if key:                                          # sizes from the servers' own counts
+                prompt, est = self.estimate(key, len(body)), est - prompt + self.estimate(key, len(body))
             first = target.split("?")[0]
             for attempt in range(3):
                 t_wait = time.monotonic()
                 srv, rid = await self.take(key, est, pin, keyless_get=(method == "GET" and not key), prompt=prompt,
-                                           launch=launch)
+                                           launch=launch, system=system, lid=lid)
                 if srv is None:
                     log(f"{key or '-'} {method} {first}: {rid}")
                     reply(client_w, 503, f"qwen-router: {rid}", retry_after=10)
@@ -583,7 +631,9 @@ class Router:
                 waited = time.monotonic() - t_wait
                 failed = False
                 try:
-                    status, down, how = await self.send(srv, method, target, headers, body, client_r, client_w)
+                    status, down, how, real = await self.send(srv, method, target, headers, body, client_r, client_w)
+                    if real:
+                        self.counted(key, len(body), real)
                     log(f"{key or '-'} {method} {first} -> {srv.name} | ~{est} tok, waited {waited:.1f} s,"
                         f" {len(body)} B up, {down} B down, {time.monotonic() - t0:.1f} s, {status}, {how}")
                     return
@@ -594,18 +644,6 @@ class Router:
                 except NoAnswer as e:                       # e.g. the request never fully arrived
                     log(f"{key or '-'} {method} {first} -> {srv.name}: closed without an answer ({e})"
                         f" after {time.monotonic() - t_wait:.1f} s; sending it again")
-                except Outgrown as e:                       # longer than this server's context: a bigger one?
-                    bigger = [s for s in self.servers.values() if s.healthy and s.ctx > srv.ctx and pin in s.name]
-                    if not (key and bigger):
-                        log(f"{key or '-'} {method} {first} -> {srv.name}: too long for its context"
-                            f" {srv.ctx}, and no server is bigger; the client gets the error")
-                        client_w.write(e.raw)
-                        await client_w.drain()
-                        return
-                    to = max(bigger, key=lambda s: (s.ctx, s.name))
-                    log(f"{key}: too long for {srv.name} (context {srv.ctx}); moving to {to.name} (context {to.ctx})")
-                    self.conversations[key]["server"] = to.name
-                    self.save_state()
                 finally:
                     await self.give_back(srv, rid, failed)
             reply(client_w, 502, "qwen-router: the server did not answer", retry_after=5)

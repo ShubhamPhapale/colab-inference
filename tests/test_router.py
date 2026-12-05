@@ -40,15 +40,15 @@ def chat(first, *later, system="You are pi.", max_tokens=None):
 # ----------------------------- conversation keys ----------------------------
 
 def test_every_turn_of_a_conversation_has_the_same_key():
-    k1, _, _ = router.conversation(chat("fix the bug"))
-    k2, _, _ = router.conversation(chat("fix the bug", "done", "now add a test"))
+    k1, _, _, _ = router.conversation(chat("fix the bug"))
+    k2, _, _, _ = router.conversation(chat("fix the bug", "done", "now add a test"))
     assert k1 and k1 == k2
 
 
 def test_other_conversations_and_subagents_have_other_keys():
-    main, _, _ = router.conversation(chat("fix the bug"))
-    sub, _, _ = router.conversation(chat("search the repo for X"))
-    other_agent, _, _ = router.conversation(chat("fix the bug", system="You are a reviewer."))
+    main, _, _, _ = router.conversation(chat("fix the bug"))
+    sub, _, _, _ = router.conversation(chat("search the repo for X"))
+    other_agent, _, _, _ = router.conversation(chat("fix the bug", system="You are a reviewer."))
     assert len({main, sub, other_agent}) == 3
 
 
@@ -63,9 +63,9 @@ def test_anthropic_and_responses_requests_have_keys():
 
 def test_non_chat_bodies_have_no_key_and_the_reply_limit_counts():
     assert router.conversation(b"not json")[0] is None
-    _, prompt, est = router.conversation(chat("hi", max_tokens=1000))
+    _, _, prompt, est = router.conversation(chat("hi", max_tokens=1000))
     assert est == prompt + 1000
-    _, prompt, est = router.conversation(chat("hi"))
+    _, _, prompt, est = router.conversation(chat("hi"))
     assert est == prompt + router.DEFAULT_REPLY
 
 
@@ -344,7 +344,8 @@ def test_a_subagent_goes_to_the_idle_server_and_an_ended_launch_frees_its_home(t
         l1, home1, _ = await get(port, "/router/launch")
         assert (await ask(port, chat("main " + big), f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
         # a subagent of that launch: a new conversation, and the T4 is idle
-        assert (await ask(port, chat("subagent task " + big), f"/l/{l1}/v1/chat/completions")).endswith(b"from colab")
+        assert (await ask(port, chat("subagent task " + big, system="You are pi. You are a delegated agent."),
+                          f"/l/{l1}/v1/chat/completions")).endswith(b"from colab")
         await get(port, f"/router/done?launch={l1}")
         l2, home2, _ = await get(port, "/router/launch")
         assert home2 == "public"                                           # kaggle's launch ended
@@ -352,19 +353,19 @@ def test_a_subagent_goes_to_the_idle_server_and_an_ended_launch_frees_its_home(t
     asyncio.run(run())
 
 
-def test_a_conversation_too_long_for_its_server_moves_to_a_bigger_one(tmp_path, quiet):
+def test_a_conversation_too_long_for_its_server_stays_and_gets_the_error(tmp_path):
     async def run():
         small, big = await TooLong("t4").start(), await FakeServer("kaggle").start()
         rt, front, port, _ = await start_router(tmp_path, ("qwen-colab-t4", small.url, 49152, 2),
                                                 ("public", big.url, 131072, 2))
         key = router.conversation(chat("task"))[0]
         rt.conversations[key] = {"server": "qwen-colab-t4", "used": time.time(), "prompt": 9000, "tokens": 17000}
-        assert (await ask(port, chat("task", "ok", "more"))).endswith(b"from kaggle")
-        assert rt.conversations[key]["server"] == "public"                 # and it stays there
-        assert len(small.seen) == 1
+        answer = await ask(port, chat("task", "ok", "more"))
+        assert answer.startswith(b"HTTP/1.1 400") and b"exceeds the available context size" in answer
+        assert rt.conversations[key]["server"] == "qwen-colab-t4"         # the client compacts; no move
+        assert big.seen == []                                              # kaggle's caches left alone
         front.close()
     asyncio.run(run())
-    assert "too long for qwen-colab-t4" in quiet.read_text()
 
 
 def test_too_long_for_every_server_returns_the_error(tmp_path):
@@ -382,3 +383,156 @@ def test_conversations_from_an_older_router_are_kept(tmp_path):
     async def run():
         return router.Router(discover=lambda: {}, state_file=tmp_path / "conv.json").conversations
     assert "abc" in asyncio.run(run())
+
+
+def test_the_session_stays_home_after_it_compacts_while_subagents_go_to_the_free_server(tmp_path, quiet):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        big = "x" * 30000
+        lid, home, _ = await get(port, "/router/launch")
+        url = f"/l/{lid}/v1/chat/completions"
+        assert (await ask(port, chat("main " + big), url)).endswith(b"from kaggle")
+        # pi compacted: same system prompt, a summary as the first message -> still home, though colab is idle
+        assert (await ask(port, chat("Summary of the conversation so far: ... " + big), url)).endswith(b"from kaggle")
+        # a subagent: its own system prompt -> the free server
+        assert (await ask(port, chat("subtask " + big, system="You are pi. You are a delegated agent."), url)).endswith(b"from colab")
+        front.close()
+    asyncio.run(run())
+    assert "the session again (compacted?)" in quiet.read_text()
+
+
+def test_the_log_shows_the_servers_cache_numbers(tmp_path, quiet):
+    class Timings(FakeServer):
+        async def handle(self, r, w):
+            head = await r.readuntil(b"\r\n\r\n")
+            n = int([l for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0].split(b":")[1])
+            await r.readexactly(n)
+            w.write(b'HTTP/1.1 200 OK\r\n\r\ndata: {"choices":[],"timings":{"cache_n":29876,"prompt_n":29}}\n\n')
+            await w.drain(); w.close()
+    async def run():
+        s = await Timings("a").start()
+        rt, front, port, _ = await start_router(tmp_path, ("qwen-a", s.url, 49152, 2))
+        await ask(port, chat("hi"))
+        front.close()
+    asyncio.run(run())
+    assert "server cache 29876 reused, 29 read" in quiet.read_text()
+
+
+class Counting(FakeServer):
+    """Like FakeServer, and ends its answer with llama.cpp's timings: the prompt counted at 4 bytes/token."""
+    async def handle(self, r, w):
+        head = await r.readuntil(b"\r\n\r\n")
+        n = int([l for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0].split(b":")[1])
+        body = await r.readexactly(n)
+        t0 = time.monotonic()
+        await asyncio.sleep(self.delay)
+        self.seen.append((t0, time.monotonic(), body))
+        w.write(b'HTTP/1.1 200 OK\r\n\r\ndata: {"timings":{"cache_n":%d,"prompt_n":10,"predicted_n":300}}\n\n'
+                % (len(body) // 4 - 10))
+        await w.drain()
+        w.close()
+
+
+def test_sizes_come_from_the_servers_own_counts_so_two_sessions_share_a_server(tmp_path, quiet):
+    async def run():
+        t4 = await Counting("t4", delay=0.5).start()
+        rt, front, port, _ = await start_router(tmp_path, ("qwen-colab-t4", t4.url, 49152, 2))
+        a, b = "a" * 60000, "b" * 60000      # 34k tokens each at 1.75 bytes/token: never together
+        await ask(port, chat(a)); await ask(port, chat(b))
+        assert t4.seen[1][0] >= t4.seen[0][1]                                # first turns: one at a time
+        t4.seen.clear()
+        await asyncio.gather(ask(port, chat(a, "ok", "next")), ask(port, chat(b, "ok", "next")))
+        (s1, e1, _), (s2, e2, _) = sorted(t4.seen)
+        assert s2 < e1                                                       # counted 15k each: together
+        front.close()
+    asyncio.run(run())
+
+
+def test_a_new_conversation_is_sized_by_what_the_servers_counted_lately(tmp_path):
+    async def run():
+        t4 = await Counting("t4").start()
+        rt, front, port, _ = await start_router(tmp_path, ("qwen-colab-t4", t4.url, 49152, 2))
+        await ask(port, chat("a" * 40000))
+        return rt
+    rt = asyncio.run(run())
+    assert 9990 <= rt.estimate(None, 32000) <= 10000                         # 4 bytes/token less 20%: 3.2
+
+
+def test_an_ended_launch_does_not_keep_its_server_busy(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        big = "x" * 30000
+        await ask(port, chat("an older session, not a launch " + big))      # on kaggle
+        l1, home1, _ = await get(port, "/router/launch")
+        assert home1 == "qwen-colab-t4"
+        await ask(port, chat("main " + big), f"/l/{l1}/v1/chat/completions")
+        await get(port, f"/router/done?launch={l1}")
+        l2, home2, _ = await get(port, "/router/launch")
+        assert home2 == "qwen-colab-t4"                                      # free again, though kaggle is bigger
+        front.close()
+    asyncio.run(run())
+
+
+def test_a_finished_subagent_stops_counting_and_a_new_session_goes_where_there_is_room(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        now = time.time()
+        rt.conversations.update({   # one session on each; kaggle's also ran two subagents 5 min ago
+            "s1": {"server": "qwen-colab-t4", "used": now, "prompt": 30000, "tokens": 38000, "launch": "bb", "main": True},
+            "s2": {"server": "public", "used": now, "prompt": 13000, "tokens": 21000, "launch": "aa", "main": True},
+            "l1": {"server": "public", "used": now - 300, "prompt": 3000, "tokens": 11000, "launch": "aa"},
+            "l2": {"server": "public", "used": now - 300, "prompt": 3000, "tokens": 11000, "launch": "aa"}})
+        for lid, srv in (("aa", "public"), ("bb", "qwen-colab-t4")):
+            rt.launches[lid] = {"server": srv, "ctx": 0, "pin": "", "main": None, "used": now, "seen": now}
+        _, home, ctx = await get(port, "/router/launch")
+        assert (home, ctx) == ("public", "131072")       # 110k free there, 11k on the T4
+        front.close()
+    asyncio.run(run())
+
+
+def test_a_new_session_avoids_a_server_filled_by_an_older_client(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        rt.conversations["old"] = {"server": "qwen-colab-t4", "used": time.time(), "prompt": 30000, "tokens": 45000}
+        homes = [(await get(port, "/router/launch"))[1] for _ in range(2)]
+        assert homes == ["public", "public"]             # the T4 is nearly full; kaggle has room for both
+        front.close()
+    asyncio.run(run())
+
+
+def test_a_subagent_never_pushes_a_sessions_cache_out_when_another_server_has_room(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        now = time.time()   # the T4 holds one 40k session; kaggle two smaller ones (more sessions, more room)
+        rt.conversations.update({
+            "t4": {"server": "qwen-colab-t4", "used": now, "prompt": 38000, "tokens": 40000},
+            "k1": {"server": "public", "used": now, "prompt": 20000, "tokens": 22000},
+            "k2": {"server": "public", "used": now, "prompt": 20000, "tokens": 22000}})
+        assert (await ask(port, chat("subtask " + "x" * 9000))).endswith(b"from kaggle")
+        front.close()
+    asyncio.run(run())
+
+
+def test_a_new_session_is_not_homed_where_it_would_push_out_a_cache(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        now = time.time()   # one 33k session on the T4; two on kaggle, with room for more
+        rt.conversations.update({
+            "t4": {"server": "qwen-colab-t4", "used": now, "prompt": 30000, "tokens": 33000},
+            "k1": {"server": "public", "used": now, "prompt": 20000, "tokens": 22000},
+            "k2": {"server": "public", "used": now, "prompt": 20000, "tokens": 22000}})
+        assert (await get(port, "/router/launch"))[1] == "public"
+        front.close()
+    asyncio.run(run())
