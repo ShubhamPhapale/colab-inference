@@ -93,7 +93,7 @@ _qwen_route() {  # this launch's home server, through the local router (qwen-rou
     fi
     if [ -n "$r" ]; then
       read -r ver ctx names <<< "$r"
-      read -r lid home ctx <<< "$(curl -s -m 30 "http://127.0.0.1:$port/router/launch?server=${QWEN_SERVER:-}")"
+      read -r lid home ctx <<< "$(curl -s -m 30 "http://127.0.0.1:$port/router/launch?server=${QWEN_SERVER:-}&client=${1:-}")"
       if [ -n "$lid" ] && [ "$lid" != - ]; then
         QWEN_LAUNCH=$lid; QWEN_PICK_URL=http://127.0.0.1:$port/l/$lid; QWEN_PICK_NAME=$home; QWEN_PICK_CTX=$ctx
         echo "qwen: this session on $home, context $ctx (servers: $names; subagents go to whichever is free)" >&2
@@ -114,12 +114,12 @@ _qwen_done() {  # tell the router this launch ended, so its server counts as fre
   QWEN_LAUNCH=; return $rc
 }
 qctx()      { _qwen_pick 2>/dev/null; echo "$QWEN_PICK_CTX"; }
-qclaude()   { _qwen_route; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
+qclaude()   { _qwen_route claude; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
                 export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ); _qwen_done; }
-qcodex()    { _qwen_route; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX \
+qcodex()    { _qwen_route codex; codex -p colab -c "model_providers.colab.base_url=\"$QWEN_PICK_URL/v1\"" -c model_context_window=$QWEN_PICK_CTX \
                 -c model_auto_compact_token_limit=$((QWEN_PICK_CTX * 8 / 10)) "$@"; _qwen_done; }   # compact at 80% of this server: Codex's defaults are set for its own models
-qopencode() { _qwen_route; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; _qwen_done; }
-qpi()       { _qwen_route; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
+qopencode() { _qwen_route opencode; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; _qwen_done; }
+qpi()       { _qwen_route pi; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
                 "$QWEN_PICK_URL" "$QWEN_PICK_CTX" "colab-$$" && pi --model "colab-$$/qwen3.8-27b" --thinking medium "$@"
               _qwen_done; }   # its own provider entry: sessions running at once don't overwrite each other
 qrun()      {  # any other client: qrun <command> [args...]; the command reads QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL, QWEN_CTX

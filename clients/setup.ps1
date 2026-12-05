@@ -112,6 +112,7 @@ function _QwenHello($Port) {
 function _QwenRoute {   # point this launch at the local router (qwen-router.py), started if needed. It sends each
                         # conversation to the server that has it cached, new ones (subagents too) to the idle server,
                         # and never more to a server than fits. $env:QWEN_ROUTER='0': straight to one server.
+    param([string]$client = '')   # pi, claude, codex, opencode; others: a client the router knows nothing about
     $py = _QwenPython
     $port = if ($env:QWEN_ROUTER_PORT) { $env:QWEN_ROUTER_PORT } else { '18091' }
     $cfg = Join-Path $HOME '.config\colab-qwen'
@@ -129,7 +130,7 @@ function _QwenRoute {   # point this launch at the local router (qwen-router.py)
         if ($r) {
             $ver, $ctx, $names = $r -split ' ', 3
             $l = $null
-            try { $l = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "http://127.0.0.1:$port/router/launch?server=$env:QWEN_SERVER").Content.Trim() } catch {}
+            try { $l = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "http://127.0.0.1:$port/router/launch?server=$env:QWEN_SERVER&client=$client").Content.Trim() } catch {}
             $lid, $home, $lctx = "$l" -split ' ', 3
             if ($lid -and $lid -ne '-') {
                 Write-Host "qwen: this session on $home, context $lctx (servers: $names; subagents go to whichever is free)"
@@ -157,7 +158,7 @@ function _QwenWithEnv($Vars, [scriptblock]$Run) {   # run with extra environment
 }
 function qctx { (_QwenPick 6>$null).Context }
 function qclaude {   # Claude Code on the best server; plain `claude` is unchanged
-    $s = _QwenRoute
+    $s = _QwenRoute claude
     $vars = @{   # same settings as clients/claude-code.sh
         ANTHROPIC_BASE_URL             = $s.Url   # no /v1: Claude Code adds /v1/messages
         ANTHROPIC_AUTH_TOKEN           = $env:COLAB_QWEN_KEY
@@ -176,19 +177,19 @@ function qclaude {   # Claude Code on the best server; plain `claude` is unchang
     finally { _QwenDone $s }
 }
 function qcodex {   # Codex on the best server; plain `codex` is unchanged
-    $s = _QwenRoute
+    $s = _QwenRoute codex
     $compact = [int]($s.Context * 0.8)   # compact at 80% of this server: Codex's defaults are set for its own models
     try { codex -p colab -c "model_providers.colab.base_url=$($s.Url)/v1" -c "model_context_window=$($s.Context)" -c "model_auto_compact_token_limit=$compact" @args }
     finally { _QwenDone $s }
 }
 function qopencode {   # opencode on the best server; plain `opencode` is unchanged
-    $s = _QwenRoute
+    $s = _QwenRoute opencode
     $a = $args
     $vars = @{ OPENCODE_CONFIG = (Join-Path $HOME '.config\colab-qwen\opencode.jsonc'); COLAB_QWEN_URL = $s.Url; QWEN_CTX = $s.Context }
     try { _QwenWithEnv $vars { opencode @a } } finally { _QwenDone $s }
 }
 function qpi {   # pi on the best server; plain `pi` is unchanged
-    $s = _QwenRoute
+    $s = _QwenRoute pi
     $cfg = Join-Path $HOME '.config\colab-qwen'
     try {
         node (Join-Path $cfg 'pi-models.mjs') (Join-Path $cfg 'pi.models.json') $s.Url $s.Context "colab-$PID"
