@@ -392,7 +392,21 @@ def install_model(p):
     return path
 
 
-def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
+def direct_read(model, meminfo="/proc/meminfo"):
+    """Read the model straight from disk (llama.cpp --load-mode dio) when RAM can't keep it cached, e.g. a Colab
+    T4 (12.7 GB RAM, 12.8 GB model): memory-mapping it then pages it in piece by piece, about half the disk's
+    speed (101 s vs 54 s measured). With room to spare (Kaggle, 29 GB), the file is still in RAM from the
+    download and memory-mapping is faster. LLAMA_ARG_LOAD_MODE set by hand wins."""
+    if os.environ.get("LLAMA_ARG_LOAD_MODE"):
+        return False
+    try:
+        total = next(int(l.split()[1]) * 1024 for l in open(meminfo) if l.startswith("MemTotal:"))
+        return total < Path(model).stat().st_size + (4 << 30)       # + llama-server's host RAM (prompt cache)
+    except (OSError, StopIteration, ValueError):
+        return False
+
+
+def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None, dio=False):
     cmd = [str(server), "-m", str(model), "--alias", MODEL_ALIAS,
            "--host", "127.0.0.1", "--port", str(PORT), "--api-key", API_KEY,
            "-ngl", "all", "-fa", "on",
@@ -412,6 +426,8 @@ def server_cmd(server, model, ctx, mtp, ubatch, tmpl=None, ts=None):
         cmd += ["-ts", ts]
     if tmpl:
         cmd += ["--chat-template-file", str(tmpl)]
+    if dio:
+        cmd += ["--load-mode", "dio"]
     return cmd
 
 
@@ -925,11 +941,14 @@ def main_gpu():
 
     env = dict(os.environ, LD_LIBRARY_PATH=ld, CUDA_CACHE_MAXSIZE=str(4 << 30))  # keep all JIT'd kernels
     server_log = LOG_DIR / "llama-server.log"
+    dio = direct_read(model)
+    if dio:
+        log(">> RAM can't keep the model cached: llama-server reads it straight from disk (--load-mode dio)")
 
     def start(a):
         log(f">> llama-server ctx={a['ctx']} mtp={a['mtp']} ubatch={a['ub']}"
             + (f" split={a['ts']}" if a["ts"] else "") + f"  (log: {server_log})")
-        return popen_stamped(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"]), server_log,
+        return popen_stamped(server_cmd(server, model, a["ctx"], a["mtp"], a["ub"], tmpl, a["ts"], dio), server_log,
                              env=env)
 
     serve(start, attempts, p, server_log)

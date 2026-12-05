@@ -258,6 +258,22 @@ def test_multi_gpu_batches_several_ubatches_so_both_gpus_work():
     assert one[one.index("-b") + 1] == "2048" and two[two.index("-b") + 1] == "8192"
 
 
+
+@pytest.mark.parametrize("ram_gb, by_hand, dio", [(12.7, None, True), (29, None, False), (12.7, "mmap", False)])
+def test_model_read_straight_from_disk_only_when_ram_cannot_cache_it(tmp_path, monkeypatch, ram_gb, by_hand, dio):
+    model = tmp_path / "m.gguf"
+    with open(model, "wb") as f:
+        f.truncate(int(12.8e9))                                     # sparse: no disk used
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal:       {int(ram_gb * 2**20)} kB\nMemFree:  1 kB\n")
+    monkeypatch.delenv("LLAMA_ARG_LOAD_MODE", raising=False)
+    if by_hand:
+        monkeypatch.setenv("LLAMA_ARG_LOAD_MODE", by_hand)
+    assert server.direct_read(model, meminfo) is dio
+    cmd = server.server_cmd("s", "m", 49152, True, 1024, dio=dio)
+    assert ("--load-mode" in cmd) is dio and (not dio or cmd[cmd.index("--load-mode") + 1] == "dio")
+    assert server.direct_read(tmp_path / "missing", meminfo) is False
+
 @pytest.mark.parametrize("native, requests", [(True, 1), (False, 2)])
 def test_self_test_needs_one_request_when_nothing_is_compiled(monkeypatch, native, requests):
     import io, json
