@@ -153,3 +153,43 @@ def test_a_failed_tailscale_install_leaves_the_server_running(tmp_path, monkeypa
     monkeypatch.setattr(server, "install_tailscale", broken)
     assert server.start_tailnet("qwen-test") == (None, None)
     assert "could not install Tailscale" in (tmp_path / "supervisor.log").read_text()
+
+
+def test_kaggle_never_starts_tailscale(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(server, "PLATFORM", "kaggle")
+    monkeypatch.setattr(server, "secret", lambda name: "tskey-test")
+    monkeypatch.setattr(server, "install_tailscale", lambda: pytest.fail("must not install Tailscale"))
+    assert server.start_tailnet("qwen-kaggle-2xt4") == (None, None)
+
+
+def test_banner_for_a_server_on_the_tailnet_only(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(server, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(server, "secret", lambda name: "x")
+    server.banner(None, dict(ctx=49152, mtp=True), dict(quant="IQ3_XS", name="qwen-colab-t4"),
+                  "http://100.1.2.3:8091")
+    out = capsys.readouterr().out
+    assert "tailnet only" in out and "curl http://100.1.2.3:8091/v1/models" in out and "None" not in out
+
+
+def test_a_server_on_the_tailnet_leaves_ngrok_alone(tmp_path, monkeypatch):
+    class Proc:
+        returncode = None
+        def poll(self):
+            return None
+    monkeypatch.setattr(server, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(server, "secret", lambda name: "x")
+    monkeypatch.setattr(server, "up", lambda srv, timeout: True)
+    monkeypatch.setattr(server, "start_tailnet", lambda name: (Proc(), "http://100.1.2.3:8091"))
+    monkeypatch.setattr(server, "start_tunnel", lambda *a: pytest.fail("must not open ngrok"))
+    monkeypatch.setattr(server, "public_ok", lambda url: pytest.fail("no public URL to check"))
+    monkeypatch.setattr(server, "status_line", lambda *a: "status")
+    ticks = iter(range(3))
+    def sleep(_):
+        if next(ticks) == 2:
+            raise KeyboardInterrupt                        # stop supervising after a few rounds
+    monkeypatch.setattr(server.time, "sleep", sleep)
+    with pytest.raises(KeyboardInterrupt):
+        server.serve(lambda a: Proc(), [dict(ctx=49152, mtp=True)],
+                     dict(quant="IQ3_XS", name="qwen-colab-t4"), tmp_path / "llama-server.log")
+    assert "ngrok URL is left for a Kaggle server" in (tmp_path / "supervisor.log").read_text()

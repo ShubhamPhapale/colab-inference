@@ -523,6 +523,11 @@ def start_tailnet(name):
     key = secret("TAILSCALE_AUTHKEY")
     if not key:
         return None, None
+    if PLATFORM == "kaggle":
+        # Kaggle stops the session within ~20 s of tailscaled starting, even before it logs in
+        # (tested 2026-12-05). Kaggle servers use the ngrok URL instead, which tailnet servers leave free.
+        log(">> Kaggle: no Tailscale (Kaggle stops sessions that run it); serving on the ngrok URL")
+        return None, None
     try:
         d = install_tailscale()
     except Exception as e:                           # the server is already up: don't lose it over this
@@ -663,7 +668,7 @@ def start_tunnel():
         tail = "".join(open(log_path, errors="replace").readlines()[-6:])
         if "ERR_NGROK_334" in tail:                  # another server of yours already holds the URL
             log(f"!! https://{dom} is already served by another running server: this one gets a"
-                " Cloudflare quick tunnel (with Tailscale, clients find it on the tailnet anyway)")
+                " Cloudflare quick tunnel: run qurl with it on your computer (see the URL below)")
         else:
             log(f"!! ngrok did not come up (wrong token/domain? another ngrok session?):\n{tail}"
                 "!! falling back to a Cloudflare quick tunnel: its URL changes every run")
@@ -714,10 +719,14 @@ BANNER_SHOWN = False
 
 
 def banner(url, a, p, tailnet=None):
-    log(f"READY {url}/v1" + (f", tailnet {tailnet}/v1" if tailnet else "")
+    """url is the public URL, or None for a server on the tailnet only."""
+    log(f"READY {url or 'no public URL'}" + (f", tailnet {tailnet}/v1" if tailnet else "")
         + f", {MODEL_ALIAS} {p['quant']}, context {a['ctx']}, MTP {a['mtp']}", show=False)
     print("\n" + "=" * 72)
-    print(f"  READY   base URL : {url}/v1")
+    if url:
+        print(f"  READY   base URL : {url}/v1")
+    else:
+        print("  READY   on your tailnet only (the ngrok URL stays free for a Kaggle server)")
     if tailnet:
         print(f"          tailnet  : {tailnet}/v1   ({p['name']}; clients pick among servers by themselves)")
     print(f"          model    : {MODEL_ALIAS}  ({p['quant']})   context: {a['ctx']} tokens   MTP: {a['mtp']}")
@@ -728,17 +737,17 @@ def banner(url, a, p, tailnet=None):
         if SPEED:
             print(f"          speed    : {SPEED}")
     print("          api key  : " + ("(your QWEN_API_KEY secret)" if secret("QWEN_API_KEY") else API_KEY))
-    print(f"  Test:  curl {url}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
+    print(f"  Test:  curl {url or tailnet}/v1/models -H \"Authorization: Bearer $COLAB_QWEN_KEY\"")
     print("  Clients read the context size from the server (qctx); nothing to change.")
-    if "trycloudflare.com" in url and not tailnet:
+    if url and "trycloudflare.com" in url and not tailnet:
         print(f"  Temporary URL. On your computer run:  qurl {url}")
     print("=" * 72 + "\n", flush=True)
 
 
-def status_line(srv, ts, misses):
+def status_line(srv, ts, misses, tun=True):
     """One line of health numbers for supervisor.log."""
     parts = [f"server {'up' if srv.poll() is None else 'down'}",
-             "public URL " + ("ok" if not misses else f"{misses} failed checks in a row"),
+             "public URL " + ("off" if tun is None else "ok" if not misses else f"{misses} failed checks in a row"),
              "tailnet " + ("off" if ts is None else "up" if ts.poll() is None else "down")]
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{PORT}/slots", headers={"Authorization": f"Bearer {API_KEY}"})
@@ -775,9 +784,13 @@ def serve(start, attempts, p, server_log, timeout=900):
         raise SystemExit(f"the server would not start with any config; see the log above ({server_log}).")
 
     ts, tailnet = start_tailnet(p["name"])
-    tun, url = start_tunnel()
-    if not url:
-        raise SystemExit(f"tunnel failed; see {LOG_DIR/'tunnel.log'}")
+    tun, url = None, None
+    if tailnet:                                   # clients reach it on the tailnet: ngrok stays free for Kaggle
+        log(">> on the tailnet only: the ngrok URL is left for a Kaggle server")
+    else:
+        tun, url = start_tunnel()
+        if not url:
+            raise SystemExit(f"tunnel failed; see {LOG_DIR/'tunnel.log'}")
     banner(url, attempts[idx], p, tailnet)
 
     misses, crashes, last_status = 0, [], 0
@@ -788,7 +801,7 @@ def serve(start, attempts, p, server_log, timeout=900):
                 log(f"rotated {f.name} (over {LOG_MAX_BYTES >> 20} MB)", show=False)
         if time.time() - last_status >= STATUS_EVERY:
             last_status = time.time()
-            log(status_line(srv, ts, misses), show=False)
+            log(status_line(srv, ts, misses, tun), show=False)
         if srv.poll() is not None:
             log(f"!! server exited ({srv.returncode}); from {server_log}:\n" + log_excerpt(server_log))
             stop(srv)                             # its leftover workers may still hold the GPU/TPU
@@ -804,6 +817,13 @@ def serve(start, attempts, p, server_log, timeout=900):
         if ts is not None and ts.poll() is not None:
             log("!! tailscaled exited; rejoining the tailnet")
             ts, tailnet = start_tailnet(p["name"])
+            if not tailnet and tun is None:       # off the tailnet: unreachable without a public URL
+                log("!! could not rejoin the tailnet; opening a public URL instead")
+                tun, url = start_tunnel()
+                if url:
+                    banner(url, attempts[idx], p, tailnet)
+        if tun is None:
+            continue
         misses = 0 if public_ok(url) else misses + 1
         if misses:
             log(f"!! public URL check failed ({misses} in a row): {url}/v1/models", show=False)

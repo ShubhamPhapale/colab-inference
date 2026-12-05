@@ -174,22 +174,22 @@ qrun python my_agent.py      # a script of your own that reads QWEN_BASE_URL and
 ```
 
 ## Several servers at once (optional)
-Run the notebook on Colab and on Kaggle (GPU or TPU) at the same time, and every client launch picks the best server that's up. Free ngrok has one URL, so only one server can hold it; the others join your private [Tailscale](https://tailscale.com) network instead, which is free for personal use.
+Run the notebook on Colab and on Kaggle (GPU or TPU) at the same time, and every client launch picks the best server that's up. Free ngrok has one URL, so only one server can hold it. Colab servers join your private [Tailscale](https://tailscale.com) network instead (free for personal use) and leave the ngrok URL to Kaggle. Kaggle can't run Tailscale: it stops any session that starts it, within about 20 seconds and before it even logs in (tested December 2026), so a Kaggle server always uses the ngrok URL.
 
 One-time setup:
 1. Create a free Tailscale account, install Tailscale on your computer and log in.
 2. In the Tailscale admin console: **Settings → Keys → Generate auth key**, with **Reusable** and **Ephemeral** on (also **Pre-approved** if you turned on device approval). Keys last at most 90 days; then generate a new one.
-3. Add it as the `TAILSCALE_AUTHKEY` secret in Colab and in Kaggle.
+3. Add it as the `TAILSCALE_AUTHKEY` secret in Colab (not needed in Kaggle, which ignores it).
 
-Each notebook then joins as `qwen-<platform>-<gpu>`: `qwen-colab-t4`, `qwen-kaggle-2xt4`, `qwen-kaggle-tpu` (choose your own with `QWEN_NAME`). On your computer:
+Each Colab notebook then joins as `qwen-colab-<gpu>`, e.g. `qwen-colab-t4` (choose your own with `QWEN_NAME`), with no public URL. Kaggle is the `public` server. On your computer:
 - `qcheck` lists every server that answers, best first.
 - `qopencode`, `qclaude`, `qcodex` and `qpi` pick the server with the largest context (TPU 256k, then 128k on bigger GPUs, then the T4's 48k) and stay on it for the whole session, so its prompt cache keeps working. A server that comes up later is used from the next launch; resume the conversation there with `claude --continue` or `codex resume`.
-- `QWEN_SERVER=tpu qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='tpu'`). `QWEN_SERVER=public` uses the ngrok URL.
+- `QWEN_SERVER=t4 qclaude` picks a server by name (PowerShell: `$env:QWEN_SERVER='t4'`). `QWEN_SERVER=public` uses the ngrok URL, i.e. Kaggle.
 - If that server stops answering (its notebook stopped or the runtime ended), the session moves to the best other server without a restart. The request in flight when it died fails, and the client's automatic retry lands on the new server. The new server has none of the conversation cached, so its first reply takes longer while it reads the whole conversation.
 
 How the move works: when a shortcut picks a tailnet server, it starts a small relay for that launch ([`clients/qwen-relay.py`](clients/qwen-relay.py), Python standard library only) and points the client at it on `127.0.0.1`. The relay passes bytes through unchanged and only changes server when a new connection can't reach the current one; it stops when the client exits. It needs Python 3: built into Linux, part of the Xcode Command Line Tools on macOS (`xcode-select --install`), [python.org](https://www.python.org/downloads/) or `winget install Python.Python.3.12` on Windows. Without Python, or with `QWEN_RELAY=0`, the shortcuts connect straight to the server as before. Its log, one line per connection with the request, bytes each way, duration and which side closed, is `~/.config/colab-qwen/relay.log`.
 
-Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. The first server to start also holds your ngrok URL, for devices without Tailscale; the others get a Cloudflare URL, which you can ignore.
+Traffic to tailnet servers goes directly over Tailscale: only your devices can reach them (the API key is still required), and it doesn't count against free ngrok's 1 GB and 20,000 requests a month. A stopped notebook drops off the tailnet within an hour. A Colab server without the `TAILSCALE_AUTHKEY` secret (or one that can't join) takes the ngrok URL as before. If two servers want ngrok, the second gets a Cloudflare URL: run `qurl <that URL>` on your computer to use it. Devices without Tailscale reach only the ngrok server.
 
 ## Daily use
 1. Open the notebook (badge above) → **Runtime → Run all**.
