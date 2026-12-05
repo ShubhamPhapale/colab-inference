@@ -536,3 +536,32 @@ def test_a_new_session_is_not_homed_where_it_would_push_out_a_cache(tmp_path):
         assert (await get(port, "/router/launch"))[1] == "public"
         front.close()
     asyncio.run(run())
+
+
+def test_a_compaction_summary_never_goes_to_a_server_too_small(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        lid, home, _ = await get(port, "/router/launch")
+        url = f"/l/{lid}/v1/chat/completions"
+        assert (await ask(port, chat("main " + "x" * 30000), url)).endswith(b"from kaggle")
+        summary = chat("<conversation>" + "y" * 200000, system="You are a context summarization assistant.")
+        assert (await ask(port, summary, url)).endswith(b"from kaggle")    # 114k: not the idle 49k T4
+        # without a launch, a request too big for the T4 still never goes there
+        assert (await ask(port, chat("z" * 120000))).endswith(b"from kaggle")
+        front.close()
+    asyncio.run(run())
+
+
+def test_any_number_of_servers(tmp_path):
+    async def run():
+        fakes = [await FakeServer(f"s{i}").start() for i in range(3)]
+        rt, front, port, _ = await start_router(tmp_path, ("public", fakes[0].url, 131072, 2),
+                                                ("qwen-colab-t4", fakes[1].url, 49152, 2),
+                                                ("qwen-colab-t4-1", fakes[2].url, 49152, 2))
+        homes = [(await get(port, "/router/launch"))[1] for _ in range(3)]
+        assert homes == ["public", "qwen-colab-t4", "qwen-colab-t4-1"]     # one session each
+        assert (await get(port, "/router/launch"))[1] == "public"          # 4th: the one with most room
+        front.close()
+    asyncio.run(run())

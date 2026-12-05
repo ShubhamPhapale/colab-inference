@@ -57,7 +57,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "9"
+VERSION = "10"
 PORT = int(os.environ.get("QWEN_ROUTER_PORT", "18091"))
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CFG = Path.home() / ".config" / "colab-qwen"
@@ -480,7 +480,10 @@ class Router:
                         log(f"{key}: {'the session again (compacted?)' if again else 'main conversation'}"
                             f" of its launch -> {target.name} (its home)")
                 else:
-                    room = [s for s in live if s.fits(est)]
+                    # never to a server too small for it while a bigger one is up (e.g. pi's compaction
+                    # summary: the whole history as text, with a system prompt of its own)
+                    big = [s for s in live if s.ctx >= est] or live
+                    room = [s for s in big if s.fits(est)]
                     # first a server where it fits beside what is cached there (so no other conversation
                     # loses its cache), then the one with the fewest sessions on it lately, then the one
                     # whose memory would be least full with it (relative to its size)
