@@ -78,10 +78,11 @@ _qwen_pick() {  # best server, or the first whose name contains $QWEN_SERVER -> 
   fi
 }
 _qwen_hello() { curl -s -m 30 "http://127.0.0.1:$1/router/hello?server=${QWEN_SERVER:-}" 2>/dev/null; }
-_qwen_route() {  # point this launch at the local router (qwen-router.py), started if needed -> QWEN_PICK_URL, QWEN_PICK_CTX.
-                 # It sends each conversation to the server that has it cached, new ones (subagents too) to the
-                 # idle server, and never more to a server than fits. QWEN_ROUTER=0: straight to one server.
-  local port=${QWEN_ROUTER_PORT:-18091} want r ver ctx names i=0
+_qwen_route() {  # this launch's home server, through the local router (qwen-router.py, started if needed)
+                 # -> QWEN_PICK_URL, QWEN_PICK_CTX (that server's exact context), QWEN_PICK_NAME, QWEN_LAUNCH.
+                 # The session runs on its home; subagents go to whichever server is free. QWEN_ROUTER=0: direct.
+  local port=${QWEN_ROUTER_PORT:-18091} want r ver ctx names lid home i=0
+  QWEN_LAUNCH=
   if [ "${QWEN_ROUTER:-${QWEN_RELAY:-1}}" != 0 ] && command -v python3 >/dev/null 2>&1; then
     want=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' ~/.config/colab-qwen/qwen-router.py 2>/dev/null)
     r=$(_qwen_hello "$port")
@@ -92,16 +93,26 @@ _qwen_route() {  # point this launch at the local router (qwen-router.py), start
     fi
     if [ -n "$r" ]; then
       read -r ver ctx names <<< "$r"
-      QWEN_PICK_URL=http://127.0.0.1:$port${QWEN_SERVER:+/s/$QWEN_SERVER}; QWEN_PICK_NAME=router
-      QWEN_PICK_CTX=$ctx; [ "${ctx:-0}" -gt 0 ] 2>/dev/null || QWEN_PICK_CTX=${QWEN_CTX:-49152}
-      echo "qwen: router on 127.0.0.1:$port, servers: ${names:--}, context $QWEN_PICK_CTX" >&2
+      read -r lid home ctx <<< "$(curl -s -m 30 "http://127.0.0.1:$port/router/launch?server=${QWEN_SERVER:-}")"
+      if [ -n "$lid" ] && [ "$lid" != - ]; then
+        QWEN_LAUNCH=$lid; QWEN_PICK_URL=http://127.0.0.1:$port/l/$lid; QWEN_PICK_NAME=$home; QWEN_PICK_CTX=$ctx
+        echo "qwen: this session on $home, context $ctx (servers: $names; subagents go to whichever is free)" >&2
+      else
+        QWEN_PICK_URL=http://127.0.0.1:$port${QWEN_SERVER:+/s/$QWEN_SERVER}; QWEN_PICK_NAME=router
+        QWEN_PICK_CTX=${QWEN_CTX:-49152}
+        echo "qwen: no server answers yet${QWEN_SERVER:+ matching '$QWEN_SERVER'}; the router keeps looking" >&2
+      fi
       return 0
     fi
     echo "qwen: router did not start (see ~/.config/colab-qwen/router.log); connecting directly" >&2
   fi
   _qwen_pick
 }
-_qwen_done() { return $?; }   # the router is shared and keeps running (idle, it does nothing)
+_qwen_done() {  # tell the router this launch ended, so its server counts as free; the router keeps running
+  local rc=$?
+  [ -n "${QWEN_LAUNCH:-}" ] && curl -s -m 2 "http://127.0.0.1:${QWEN_ROUTER_PORT:-18091}/router/done?launch=$QWEN_LAUNCH" >/dev/null
+  QWEN_LAUNCH=; return $rc
+}
 qctx()      { _qwen_pick 2>/dev/null; echo "$QWEN_PICK_CTX"; }
 qclaude()   { _qwen_route; ( export QWEN_CTX=$QWEN_PICK_CTX; source ~/.config/colab-qwen/claude-code.sh &&
                 export ANTHROPIC_BASE_URL=$QWEN_PICK_URL && claude --effort medium "$@" ); _qwen_done; }
@@ -109,7 +120,8 @@ qcodex()    { _qwen_route; codex -p colab -c "model_providers.colab.base_url=\"$
                 -c model_auto_compact_token_limit=$((QWEN_PICK_CTX * 8 / 10)) "$@"; _qwen_done; }   # compact at 80% of this server: Codex's defaults are set for its own models
 qopencode() { _qwen_route; OPENCODE_CONFIG=~/.config/colab-qwen/opencode.jsonc COLAB_QWEN_URL=$QWEN_PICK_URL QWEN_CTX=$QWEN_PICK_CTX opencode "$@"; _qwen_done; }
 qpi()       { _qwen_route; node ~/.config/colab-qwen/pi-models.mjs ~/.config/colab-qwen/pi.models.json \
-                "$QWEN_PICK_URL" "$QWEN_PICK_CTX" && pi --model colab/qwen3.8-27b --thinking medium "$@"; _qwen_done; }
+                "$QWEN_PICK_URL" "$QWEN_PICK_CTX" "colab-$$" && pi --model "colab-$$/qwen3.8-27b" --thinking medium "$@"
+              _qwen_done; }   # its own provider entry: sessions running at once don't overwrite each other
 qrun()      {  # any other client: qrun <command> [args...]; the command reads QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL, QWEN_CTX
   [ $# -gt 0 ] || { echo "usage: qrun <command> [args...]" >&2; return 2; }
   _qwen_route

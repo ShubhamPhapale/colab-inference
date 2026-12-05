@@ -295,3 +295,90 @@ def test_servers_are_not_rechecked_on_every_request(tmp_path):
         front.close()
     asyncio.run(run())
     assert len(calls) == 1                                 # once at the start; idle or busy, not per request
+
+
+async def get(port, path):
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    w.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()); await w.drain()
+    data = await r.read()
+    w.close()
+    return data.split(b"\r\n\r\n", 1)[1].decode().split()
+
+
+class TooLong(FakeServer):
+    """A llama.cpp server whose context is too small for every request."""
+    async def handle(self, r, w):
+        head = await r.readuntil(b"\r\n\r\n")
+        n = int([l for l in head.split(b"\r\n") if l.lower().startswith(b"content-length")][0].split(b":")[1])
+        self.seen.append((0, 0, await r.readexactly(n)))
+        err = b'{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}'
+        w.write(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(err) + err)
+        await w.drain()
+        w.close()
+
+
+def test_launches_get_homes_with_their_exact_context(tmp_path, quiet):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        big = "x" * 30000
+        l1, home1, ctx1 = await get(port, "/router/launch")
+        assert (home1, ctx1) == ("public", "131072")                       # 1st session: the bigger one
+        l2, home2, ctx2 = await get(port, "/router/launch")
+        assert (home2, ctx2) == ("qwen-colab-t4", "49152")                 # 2nd: the free one, told 49k
+        assert (await ask(port, chat("main 1 " + big), f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
+        assert (await ask(port, chat("main 2 " + big), f"/l/{l2}/v1/chat/completions")).endswith(b"from colab")
+        assert (await ask(port, chat("main 1 " + big, "ok", "next"), f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
+        front.close()
+    asyncio.run(run())
+    assert quiet.read_text().count("main conversation of its launch") == 2
+
+
+def test_a_subagent_goes_to_the_idle_server_and_an_ended_launch_frees_its_home(tmp_path):
+    async def run():
+        kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
+        rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
+                                                ("qwen-colab-t4", colab.url, 49152, 2))
+        big = "x" * 30000
+        l1, home1, _ = await get(port, "/router/launch")
+        assert (await ask(port, chat("main " + big), f"/l/{l1}/v1/chat/completions")).endswith(b"from kaggle")
+        # a subagent of that launch: a new conversation, and the T4 is idle
+        assert (await ask(port, chat("subagent task " + big), f"/l/{l1}/v1/chat/completions")).endswith(b"from colab")
+        await get(port, f"/router/done?launch={l1}")
+        l2, home2, _ = await get(port, "/router/launch")
+        assert home2 == "public"                                           # kaggle's launch ended
+        front.close()
+    asyncio.run(run())
+
+
+def test_a_conversation_too_long_for_its_server_moves_to_a_bigger_one(tmp_path, quiet):
+    async def run():
+        small, big = await TooLong("t4").start(), await FakeServer("kaggle").start()
+        rt, front, port, _ = await start_router(tmp_path, ("qwen-colab-t4", small.url, 49152, 2),
+                                                ("public", big.url, 131072, 2))
+        key = router.conversation(chat("task"))[0]
+        rt.conversations[key] = {"server": "qwen-colab-t4", "used": time.time(), "prompt": 9000, "tokens": 17000}
+        assert (await ask(port, chat("task", "ok", "more"))).endswith(b"from kaggle")
+        assert rt.conversations[key]["server"] == "public"                 # and it stays there
+        assert len(small.seen) == 1
+        front.close()
+    asyncio.run(run())
+    assert "too long for qwen-colab-t4" in quiet.read_text()
+
+
+def test_too_long_for_every_server_returns_the_error(tmp_path):
+    async def run():
+        small = await TooLong("t4").start()
+        rt, front, port, _ = await start_router(tmp_path, ("qwen-colab-t4", small.url, 49152, 2))
+        answer = await ask(port, chat("task"))
+        assert answer.startswith(b"HTTP/1.1 400") and b"exceeds the available context size" in answer
+        front.close()
+    asyncio.run(run())
+
+
+def test_conversations_from_an_older_router_are_kept(tmp_path):
+    (tmp_path / "conv.json").write_text(json.dumps({"abc": {"server": "qwen-a", "used": time.time()}}))
+    async def run():
+        return router.Router(discover=lambda: {}, state_file=tmp_path / "conv.json").conversations
+    assert "abc" in asyncio.run(run())

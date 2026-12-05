@@ -128,17 +128,25 @@ function _QwenRoute {   # point this launch at the local router (qwen-router.py)
         }
         if ($r) {
             $ver, $ctx, $names = $r -split ' ', 3
-            $ctx = [int]$ctx
-            if ($ctx -le 0) { $ctx = if ($env:QWEN_CTX) { [int]$env:QWEN_CTX } else { 49152 } }
+            $l = $null
+            try { $l = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri "http://127.0.0.1:$port/router/launch?server=$env:QWEN_SERVER").Content.Trim() } catch {}
+            $lid, $home, $lctx = "$l" -split ' ', 3
+            if ($lid -and $lid -ne '-') {
+                Write-Host "qwen: this session on $home, context $lctx (servers: $names; subagents go to whichever is free)"
+                return [pscustomobject]@{ Context = [int]$lctx; Name = $home; Url = "http://127.0.0.1:$port/l/$lid"; Launch = $lid; Port = $port }
+            }
+            $ctx = if ($env:QWEN_CTX) { [int]$env:QWEN_CTX } else { 49152 }
             $url = "http://127.0.0.1:$port" + $(if ($env:QWEN_SERVER) { "/s/$env:QWEN_SERVER" } else { '' })
-            Write-Host "qwen: router on 127.0.0.1:$port, servers: $names, context $ctx"
+            Write-Host "qwen: no server answers yet; the router keeps looking"
             return [pscustomobject]@{ Context = $ctx; Name = 'router'; Url = $url }
         }
         Write-Host "qwen: router did not start (see $cfg\router.log); connecting directly"
     }
     return _QwenPick
 }
-function _QwenDone($s) { }   # the router is shared and keeps running (idle, it does nothing)
+function _QwenDone($s) {   # tell the router this launch ended, so its server counts as free; the router keeps running
+    if ($s.Launch) { try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 -Uri "http://127.0.0.1:$($s.Port)/router/done?launch=$($s.Launch)" | Out-Null } catch {} }
+}
 function _QwenWithEnv($Vars, [scriptblock]$Run) {   # run with extra environment variables, then restore
     $saved = @{}
     foreach ($k in $Vars.Keys) {
@@ -183,8 +191,8 @@ function qpi {   # pi on the best server; plain `pi` is unchanged
     $s = _QwenRoute
     $cfg = Join-Path $HOME '.config\colab-qwen'
     try {
-        node (Join-Path $cfg 'pi-models.mjs') (Join-Path $cfg 'pi.models.json') $s.Url $s.Context
-        if ($LASTEXITCODE -eq 0) { pi --model colab/qwen3.8-27b --thinking medium @args }
+        node (Join-Path $cfg 'pi-models.mjs') (Join-Path $cfg 'pi.models.json') $s.Url $s.Context "colab-$PID"
+        if ($LASTEXITCODE -eq 0) { pi --model "colab-$PID/qwen3.8-27b" --thinking medium @args }   # its own provider entry
     } finally { _QwenDone $s }
 }
 function qrun {   # any other client: qrun <command> [args...]; the command reads QWEN_BASE_URL, QWEN_API_KEY, QWEN_MODEL, QWEN_CTX

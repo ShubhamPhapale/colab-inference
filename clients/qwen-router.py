@@ -11,6 +11,10 @@ Servers: every online qwen-* machine on your tailnet, plus the public URL (COLAB
 ~/.config/colab-qwen/env). Checked when a shortcut starts, when a server stops answering, and every
 5 min while requests come in: never while idle, so it doesn't use up free ngrok's request quota.
 
+Each client launch (qpi, qclaude, ...) first gets a home server: the one with the fewest launches
+on it, then the larger (GET /router/launch). The launch is told that server's exact context and
+talks to /l/<launch>/...; its first agent-sized conversation (the session itself) runs on its home.
+
 Each request is routed by its conversation: the system prompt plus the first message, which stay
 the same for every turn of a conversation, and differ between conversations and subagents.
   - A known conversation goes back to its server, so the server reuses its cached prompt and only
@@ -27,23 +31,27 @@ Request bodies are passed on byte for byte, so the servers' prompt caches see ex
 client sent. /s/<name>/... (e.g. http://127.0.0.1:18091/s/t4/v1) uses only servers whose name
 contains <name>.
 
-Also: a request whose server closes without answering (the request never fully arrived) is sent
+A request that its server refuses as longer than its context (a subagent on a smaller server than
+its launch's) goes to a bigger server, and its conversation stays there; with none bigger, the
+client gets the error (pi then compacts). Also: a request whose server closes without answering (the request never fully arrived) is sent
 again once; connections to tailnet servers use 1000-byte segments (QWEN_RELAY_MSS), because some
 mobile networks drop full-size packets. One line per request goes to ~/.config/colab-qwen/router.log.
 
-It runs until GET /router/quit (or a reboot); idle, it sends nothing. GET /router/hello?server=<name>:
+GET /router/launch?server=<name>: "<launch> <home server> <its context>"; GET /router/done?launch=<id>
+when that client exits. It runs until GET /router/quit (or a reboot); idle, it sends nothing.
+GET /router/hello?server=<name>:
 "<version> <context> <servers>", the smallest context among the servers (whose name contains
 <name>); it re-checks the servers first if the list is older than 30 s. GET /router/status: the state
 as JSON. GET /router/quit: stop taking connections, finish what is in flight, exit.
 Python 3.8+, standard library only.
 """
-import argparse, asyncio, hashlib, json, os, re, shutil, signal, socket, ssl, subprocess, time, traceback
+import argparse, asyncio, hashlib, json, os, re, secrets, shutil, signal, socket, ssl, subprocess, time, traceback
 import urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "3"
+VERSION = "4"
 PORT = int(os.environ.get("QWEN_ROUTER_PORT", "18091"))
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CFG = Path.home() / ".config" / "colab-qwen"
@@ -246,6 +254,16 @@ class Unreachable(Exception):
     """The server could not be connected to."""
 
 
+class Outgrown(Exception):
+    """The server refused the request as longer than its context; .raw is its answer, for the client."""
+    def __init__(self, raw):
+        super().__init__("too long")
+        self.raw = raw
+
+
+OVERFLOW = re.compile(rb"exceed_context_size|exceeds the available context|maximum context length")
+
+
 async def read_request(reader, writer):
     """(method, target, headers, body) of the next request, or None if the client closed."""
     try:
@@ -284,7 +302,8 @@ class Router:
     def __init__(self, discover=discover, state_file=STATE):
         self.discover, self.state_file = discover, state_file
         self.servers = {}                                   # name -> Server
-        self.conversations = {}                             # key -> {"server": name, "used": time}
+        self.conversations = {}                             # key -> {"server": name, "used": time, ...}
+        self.launches = {}                                  # id -> {"server", "ctx", "pin", "main", "used"}
         self.changed = asyncio.Condition()
         self.refreshing, self.refreshed = None, 0.0
         self.next_id, self.closing = 0, False
@@ -295,15 +314,18 @@ class Router:
     def load_state(self):
         try:
             data = json.loads(self.state_file.read_text())
+            if "conversations" not in data:                 # written by router 3 and earlier
+                data = {"conversations": data}
             cutoff = time.time() - FORGET_AFTER
-            self.conversations = {k: v for k, v in data.items() if v.get("used", 0) > cutoff}
+            self.conversations = {k: v for k, v in data.get("conversations", {}).items() if v.get("used", 0) > cutoff}
+            self.launches = {k: v for k, v in data.get("launches", {}).items() if v.get("seen", 0) > cutoff}
         except (OSError, ValueError, AttributeError):
-            self.conversations = {}
+            self.conversations, self.launches = {}, {}
 
     def save_state(self):
         try:
             tmp = self.state_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.conversations))
+            tmp.write_text(json.dumps({"conversations": self.conversations, "launches": self.launches}))
             os.replace(tmp, self.state_file)
         except OSError:
             pass
@@ -350,6 +372,29 @@ class Router:
         """Agent-sized conversations active on srv lately (a session, a subagent)."""
         return sum(1 for c in self.recent(srv, but) if c.get("prompt", 0) >= AGENT_TOKENS)
 
+    def launched(self, srv):
+        """Client launches running on srv: started or used in the last 20 min, and not ended."""
+        cutoff = time.time() - ACTIVE_WINDOW
+        return sum(1 for l in self.launches.values() if l["server"] == srv.name and l["used"] > cutoff)
+
+    async def launch(self, pin=""):
+        """A home server for a new client launch: the one with the fewest launches and sessions on it,
+        then the larger. Its main conversation will run there, and the client is told its exact context.
+        Returns (id, Server) or (None, None) if no server answers."""
+        if time.monotonic() - self.refreshed > HELLO_REFRESH:
+            await self.refresh()
+        live = [s for s in self.servers.values() if s.healthy and pin in s.name]
+        if not live:
+            return None, None
+        home = min(live, key=lambda s: (self.launched(s), self.sessions(s), -s.ctx, s.name))
+        lid = secrets.token_hex(4)
+        now = time.time()
+        self.launches[lid] = {"server": home.name, "ctx": home.ctx, "pin": pin, "main": None, "used": now, "seen": now}
+        self.save_state()
+        log(f"launch {lid}: home {home.name}, context {home.ctx} ("
+            + ", ".join(f"{s.name} {self.launched(s) - (s is home)} launches" for s in live) + ")")
+        return lid, home
+
     def load(self, srv, but=None):
         """Tokens of the conversations active on srv lately: what its memory is holding for them."""
         return sum(c.get("tokens", 0) for c in self.recent(srv, but))
@@ -359,7 +404,7 @@ class Router:
         return min(ctxs) if ctxs else 0
 
     # --- choosing a server ---
-    async def take(self, key, est, pin, keyless_get=False, prompt=0):
+    async def take(self, key, est, pin, keyless_get=False, prompt=0, launch=None):
         """Reserve room for this request on a server: (Server, request id), or (None, reason)."""
         deadline = time.monotonic() + QUEUE_MAX
         refreshed = False
@@ -380,10 +425,18 @@ class Router:
                     return None, "no server answers" + (f" matching '{pin}'" if pin else "")
                 conv = self.conversations.get(key) if key else None
                 home = self.servers.get(conv["server"]) if conv else None
-                if keyless_get:                             # e.g. GET /v1/models: the smallest context
-                    target = min(live, key=lambda s: (s.ctx, s.name))
+                lhome = self.servers.get(launch["server"]) if launch else None
+                main = (launch is not None and not conv and launch.get("main") is None
+                        and prompt >= AGENT_TOKENS and lhome in live)
+                if keyless_get:                             # e.g. GET /v1/models: its launch's server, or the smallest
+                    target = lhome if lhome in live else min(live, key=lambda s: (s.ctx, s.name))
                 elif home in live:                          # its cache is there: wait for room, don't move
                     target = home if home.fits(est) else None
+                elif main:                                  # a launch's first session: on its home server,
+                    target = lhome if lhome.fits(est) else None   # whose exact context the client was told
+                    if target:
+                        launch["main"] = key
+                        log(f"{key}: main conversation of its launch -> {target.name} (its home)")
                 else:
                     room = [s for s in live if s.fits(est)]
                     # the server with the fewest sessions on it lately, then the one whose memory
@@ -459,7 +512,19 @@ class Router:
             status_line, *hl = head.decode("latin-1").split("\r\n")
             status = int(status_line.split(" ")[1])
             keep = [l for l in hl if l and l.split(":", 1)[0].strip().lower() not in ("connection", "keep-alive")]
-            client_w.write(("\r\n".join([status_line] + keep + ["Connection: close"]) + "\r\n\r\n").encode("latin-1"))
+            out = ("\r\n".join([status_line] + keep + ["Connection: close"]) + "\r\n\r\n").encode("latin-1")
+            if status == 400:                               # "too long for this server"? then another may take it
+                length = [l.split(":", 1)[1] for l in hl if l.lower().startswith("content-length:")]
+                try:
+                    err = await (r.readexactly(int(length[0])) if length else r.read(1 << 20))
+                except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+                    raise NoAnswer(type(e).__name__) from None
+                if OVERFLOW.search(err):
+                    raise Outgrown(out + err)
+                client_w.write(out + err)
+                await client_w.drain()
+                return status, len(err), "done"
+            client_w.write(out)
             down = 0
             gone = asyncio.ensure_future(client_r.read(1))    # the client hanging up (e.g. Esc in pi)
             try:                                            # from here on, never retried: the client has part of it
@@ -493,7 +558,15 @@ class Router:
             if path.startswith("/router/"):
                 await self.control(path, target, client_w)
                 return
-            pin = ""
+            pin, launch = "", None
+            m = re.match(r"/l/([0-9a-f]+)(/.*)$", target)        # a launch: see launch()
+            if m:
+                launch, target = self.launches.get(m.group(1)), m.group(2)
+                if launch:
+                    pin = launch.get("pin", "")
+                    launch["seen"] = time.time()
+                    if not launch.get("ended"):
+                        launch["used"] = launch["seen"]
             m = re.match(r"/s/([^/]+)(/.*)$", target)
             if m:
                 pin, target = urllib.parse.unquote(m.group(1)), m.group(2)
@@ -501,7 +574,8 @@ class Router:
             first = target.split("?")[0]
             for attempt in range(3):
                 t_wait = time.monotonic()
-                srv, rid = await self.take(key, est, pin, keyless_get=(method == "GET" and not key), prompt=prompt)
+                srv, rid = await self.take(key, est, pin, keyless_get=(method == "GET" and not key), prompt=prompt,
+                                           launch=launch)
                 if srv is None:
                     log(f"{key or '-'} {method} {first}: {rid}")
                     reply(client_w, 503, f"qwen-router: {rid}", retry_after=10)
@@ -520,6 +594,18 @@ class Router:
                 except NoAnswer as e:                       # e.g. the request never fully arrived
                     log(f"{key or '-'} {method} {first} -> {srv.name}: closed without an answer ({e})"
                         f" after {time.monotonic() - t_wait:.1f} s; sending it again")
+                except Outgrown as e:                       # longer than this server's context: a bigger one?
+                    bigger = [s for s in self.servers.values() if s.healthy and s.ctx > srv.ctx and pin in s.name]
+                    if not (key and bigger):
+                        log(f"{key or '-'} {method} {first} -> {srv.name}: too long for its context"
+                            f" {srv.ctx}, and no server is bigger; the client gets the error")
+                        client_w.write(e.raw)
+                        await client_w.drain()
+                        return
+                    to = max(bigger, key=lambda s: (s.ctx, s.name))
+                    log(f"{key}: too long for {srv.name} (context {srv.ctx}); moving to {to.name} (context {to.ctx})")
+                    self.conversations[key]["server"] = to.name
+                    self.save_state()
                 finally:
                     await self.give_back(srv, rid, failed)
             reply(client_w, 502, "qwen-router: the server did not answer", retry_after=5)
@@ -539,9 +625,18 @@ class Router:
             pin = (q.get("server") or [""])[0]
             names = ",".join(n for n, s in self.servers.items() if s.healthy and pin in n) or "-"
             body = f"{VERSION} {self.context(pin)} {names}\n".encode()
+        elif path == "/router/launch":
+            lid, home = await self.launch((q.get("server") or [""])[0])
+            body = (f"{lid} {home.name} {home.ctx}\n" if lid else "- - 0\n").encode()
+        elif path == "/router/done":
+            for lid in q.get("launch", []):
+                if lid in self.launches:
+                    self.launches[lid].update(ended=True, used=0)   # its server is free for the next launch
+                    log(f"launch {lid} ended")
+            body = b"ok\n"
         elif path == "/router/status":
             body = json.dumps({"version": VERSION, "servers": {n: s.info() for n, s in self.servers.items()},
-                               "conversations": self.conversations},
+                               "launches": self.launches, "conversations": self.conversations},
                               indent=1).encode()
         elif path == "/router/quit":
             self.closing = True
