@@ -14,10 +14,13 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
   NGROK_DOMAIN     your free ngrok static domain          - for a stable URL
   TAILSCALE_AUTHKEY optional: join your Tailscale network as qwen-<platform>-<gpu>, so clients
                    can find and pick among several running servers (see README)
-  HF_TOKEN         optional
+  HF_TOKEN         optional; on a TPU, a token with write access keeps the compiled TPU graphs in a
+                   private Hugging Face repo, so later starts skip compiling (~20-40 min)
 Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
                                     QWEN_NAME=my-t4 (tailnet name: qwen-my-t4)
                                     QWEN_LOG_DIR=/content/drive/MyDrive/qwen-logs (keep logs off the VM)
+                                    TPU: QWEN_VLLM_TPU=0.34.0 (pin a version; a new one compiles again)
+                                         QWEN_XLA_CACHE_REPO=you/repo (default <HF user>/qwen-tpu-xla-cache)
 """
 
 import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
@@ -87,6 +90,12 @@ TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM hold
 # conversation, ~5 s per 50k tokens); start-up then checks that answers given together are right,
 # and falls back to one at a time if not.
 TPU_SEQS    = max(1, int(os.environ.get("QWEN_TPU_SEQS", "1")))
+VLLM_TPU_PIN = os.environ.get("QWEN_VLLM_TPU", "")      # default: the latest release
+# Compiling the TPU graphs is most of a first start (~20-40 min). vLLM keeps them in JAX's compilation
+# cache, but that is on the VM's disk, gone with the session. With an HF_TOKEN that can write, they are
+# also kept in this private Hugging Face repo (one folder per vllm-tpu version) and loaded at the next
+# start, so only the first start of a vllm-tpu version compiles.
+XLA_CACHE_REPO = os.environ.get("QWEN_XLA_CACHE_REPO", "")   # default: <your HF user>/qwen-tpu-xla-cache
 
 
 # ----------------------------- platform, secrets, helpers ------------------
@@ -380,6 +389,20 @@ def sees_gpu(server, ld):
     return "CUDA" in out
 
 
+def hf_cli():
+    """The `hf` command, installed into the notebook's Python (with uv) if it is missing."""
+    if not shutil.which("hf"):
+        sh(f"{sys.executable} -m pip install -q uv 'huggingface_hub[hf_xet]'")
+    return shutil.which("hf") or str(Path(sys.executable).parent / "hf")
+
+
+def hf_env():
+    env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")   # more parallel connections
+    if secret("HF_TOKEN"):
+        env["HF_TOKEN"] = secret("HF_TOKEN")
+    return env
+
+
 def install_model(p):
     path = ROOT / "models" / p["file"]
     if path.exists():
@@ -387,13 +410,9 @@ def install_model(p):
     path.parent.mkdir(parents=True, exist_ok=True)
     for old in path.parent.glob("*.gguf"):          # switched quant: free the disk
         old.unlink()
-    if not shutil.which("hf"):
-        sh(f"{sys.executable} -m pip install -q 'huggingface_hub[hf_xet]'")
-    env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")   # more parallel connections: the download is the
-    if secret("HF_TOKEN"):                                    # biggest part of a start
-        env["HF_TOKEN"] = secret("HF_TOKEN")
+    hf = hf_cli()                                   # the download is the biggest part of a start
     t0 = time.time()
-    sh(["hf", "download", HF_REPO, "--include", p["file"], "--local-dir", str(path.parent)], env=env)
+    sh([hf, "download", HF_REPO, "--include", p["file"], "--local-dir", str(path.parent)], env=hf_env())
     secs = time.time() - t0
     log(f">> model downloaded in {secs:.0f} s ({p['size'] / max(secs, 1) / 1e6:.0f} MB/s)")
     return path
@@ -460,9 +479,16 @@ def has_tpu():
                 or any(k in os.environ for k in ("TPU_ACCELERATOR_TYPE", "TPU_NAME", "TPU_WORKER_ID")))
 
 
-def tpu_env():
-    env = dict(os.environ, VLLM_XLA_CACHE_PATH=str(ROOT / "xla_cache"),  # restarts skip recompiling
-               MIN_TOKEN_BUCKET="64", NUM_PRECOMPILE_WORKERS="4", HF_HOME=str(ROOT / "hf"))
+def xla_dir(ver):
+    return ROOT / "xla_cache" / ver
+
+
+def tpu_env(ver=None):
+    # More compile threads than vLLM's 1: the host has plenty of CPUs, and a first start is mostly compiling.
+    workers = max(4, min(8, (os.cpu_count() or 32) // 8))
+    env = dict(os.environ, MIN_TOKEN_BUCKET="64", NUM_PRECOMPILE_WORKERS=str(workers), HF_HOME=str(ROOT / "hf"))
+    if ver:
+        env["VLLM_XLA_CACHE_PATH"] = str(xla_dir(ver))     # restarts (and, with XLA_CACHE_REPO, sessions) skip compiling
     env.pop("TPU_LIBRARY_PATH", None)        # the venv ships its own libtpu
     return env
 
@@ -507,7 +533,7 @@ def tpu_devices(py):
     return n, kind
 
 
-def install_tpu_weights(py):
+def install_tpu_weights():
     # An attached Kaggle copy of Qwen/Qwen3.8-27B (any dataset named like qwen3-8-27b) skips the download.
     for d in sorted(glob.glob("/kaggle/input/*") + glob.glob("/kaggle/input/datasets/*/*")):
         if (re.search(r"qwen3[-_.]?8[-_.]?27b", Path(d).name, re.I) and Path(d, "config.json").exists()
@@ -518,14 +544,101 @@ def install_tpu_weights(py):
     have = sum(f.stat().st_size for f in dest.glob("*.safetensors")) if dest.exists() else 0
     if shutil.disk_usage(ROOT).free + have < 60e9:
         sys.exit(f"!! {ROOT} has {shutil.disk_usage(ROOT).free / 1e9:.0f} GB free; the bf16 weights need ~56 GB.")
-    hf = py.parent / "hf"                   # the venv's huggingface_hub is recent; the image's may not be
-    if not hf.exists():
-        sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(py), "huggingface_hub[hf_xet]"])
-    env = dict(os.environ, HF_XET_HIGH_PERFORMANCE="1")
-    if secret("HF_TOKEN"):
-        env["HF_TOKEN"] = secret("HF_TOKEN")
-    sh([str(hf), "download", TPU_HF_REPO, "--local-dir", str(dest)], env=env)   # resumes; skips finished files
+    t0 = time.time()
+    sh([hf_cli(), "download", TPU_HF_REPO, "--local-dir", str(dest)], env=hf_env())   # resumes; skips finished files
+    got = sum(f.stat().st_size for f in dest.glob("*.safetensors")) - have
+    log(f">> weights downloaded in {time.time() - t0:.0f} s ({got / max(time.time() - t0, 1) / 1e6:.0f} MB/s)")
     return dest
+
+
+# The compiled TPU graphs, kept between sessions in a private Hugging Face repo (see XLA_CACHE_REPO).
+# Small scripts run in the notebook's Python, whose huggingface_hub hf_cli() made recent.
+XLA_FETCH = r"""
+import sys
+from huggingface_hub import HfApi, snapshot_download
+repo, ver, dest = sys.argv[1:4]
+repo = repo or HfApi().whoami()["name"] + "/qwen-tpu-xla-cache"
+print("REPO", repo, flush=True)
+try:
+    snapshot_download(repo, allow_patterns=[ver + "/*"], local_dir=dest)
+except Exception as e:
+    if type(e).__name__ != "RepositoryNotFoundError":      # none yet: the first upload creates it
+        raise
+"""
+XLA_SAVE = r"""
+import sys
+from huggingface_hub import HfApi
+repo, ver, folder = sys.argv[1:4]
+names = sys.stdin.read().split()
+api = HfApi()
+api.create_repo(repo, private=True, exist_ok=True)
+api.upload_folder(repo_id=repo, folder_path=folder, path_in_repo=ver, allow_patterns=names,
+                  commit_message=f"vllm-tpu {ver}: {len(names)} compiled graphs")
+"""
+XLA = {}                                    # vllm-tpu version -> (repo, names already in the repo)
+
+
+def xla_files(ver):
+    d = xla_dir(ver)
+    return {f.relative_to(d).as_posix(): f for f in d.rglob("*")
+            if f.is_file() and not f.name.endswith("-atime")}    # -atime: JAX's last-use stamps
+
+
+def fetch_xla_cache(ver):
+    """Download the compiled graphs earlier sessions kept for this vllm-tpu version. Returns True if any."""
+    if ver in XLA:
+        return bool(XLA[ver][1])
+    if not secret("HF_TOKEN"):
+        log("   no HF_TOKEN: compiled TPU graphs are not kept between sessions, so every start compiles"
+            " (~20-40 min). An HF_TOKEN with write access makes later starts skip it.")
+        XLA[ver] = (None, set())
+        return False
+    t0 = time.time()
+    xla_dir(ver).mkdir(parents=True, exist_ok=True)
+    r = subprocess.run([sys.executable, "-c", XLA_FETCH, XLA_CACHE_REPO, ver, str(ROOT / "xla_cache")],
+                       capture_output=True, text=True, env=hf_env(), timeout=1800)
+    m = re.search(r"^REPO (\S+)", r.stdout, re.M)
+    if r.returncode or not m:
+        log(f"!! could not fetch compiled TPU graphs: {(r.stderr or r.stdout).strip()[-300:]}")
+        XLA[ver] = (m and m[1], set(xla_files(ver)))  # keep what did arrive
+        if m:                                        # the repo is known: still save what this start compiles
+            threading.Thread(target=keep_xla_cache, args=(ver,), daemon=True).start()
+        return False
+    have = xla_files(ver)
+    XLA[ver] = (m[1], set(have))
+    if have:
+        size = sum(f.stat().st_size for f in have.values())
+        log(f">> {len(have)} compiled TPU graphs for vllm-tpu {ver} ({size / 1e9:.1f} GB) from hf.co/{m[1]}"
+            f" in {time.time() - t0:.0f} s: no compiling")
+    else:
+        log(f"   no compiled TPU graphs for vllm-tpu {ver} in hf.co/{m[1]} yet: this start compiles them"
+            " (~20-40 min) and saves them there as they finish")
+    threading.Thread(target=keep_xla_cache, args=(ver,), daemon=True).start()
+    return bool(have)
+
+
+def keep_xla_cache(ver):
+    """Every 5 min, upload graphs compiled since (written 2+ min ago, so finished): during a first start's
+    precompile, and later shapes compiled on first use. A session that dies midway keeps what it saved."""
+    repo, have = XLA[ver]
+    fails = 0
+    while fails < 3:
+        time.sleep(300)
+        files = xla_files(ver)
+        new = sorted(n for n, f in files.items() if n not in have and time.time() - f.stat().st_mtime > 120)
+        if not new:
+            continue
+        t0, size = time.time(), sum(files[n].stat().st_size for n in new)
+        r = subprocess.run([sys.executable, "-c", XLA_SAVE, repo, ver, str(xla_dir(ver))], input="\n".join(new),
+                           capture_output=True, text=True, env=hf_env(), timeout=3600)
+        if r.returncode == 0:
+            have.update(new)
+            log(f">> saved {len(new)} compiled TPU graphs ({size / 1e9:.2f} GB) to hf.co/{repo}"
+                f" in {time.time() - t0:.0f} s", show=False)
+        else:
+            fails += 1
+            log(f"!! could not save compiled TPU graphs to hf.co/{repo} (does HF_TOKEN have write access?):"
+                f" {r.stderr.strip()[-300:]}")
 
 
 def tpu_server_cmd(ver, model, ctx, tmpl, seqs=TPU_SEQS):
@@ -1002,25 +1115,36 @@ def main_gpu():
 
 def main_tpu():
     log(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]")
-    vers = list(dict.fromkeys(v for v in (latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
+    hf_cli()                                          # hf and uv, before the threads below use them
+    pool = ThreadPoolExecutor(max_workers=2)
+    weights_job = pool.submit(install_tpu_weights)    # the ~55 GB download is the longest step: start it now
+    vers = list(dict.fromkeys(v for v in (VLLM_TPU_PIN or latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
+    cache_job = pool.submit(fetch_xla_cache, vers[0])  # graphs compiled by earlier sessions
+    t0 = time.time()
     while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
         vers.pop(0)
     if not vers:
         sys.exit("!! could not install any vllm-tpu version; see the output above.")
+    log(f">> vllm-tpu {vers[0]} installed in {time.time() - t0:.0f} s")
     n, kind = tpu_devices(tpu_py(vers[0]))
     log(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx")
-    model = install_tpu_weights(tpu_py(vers[0]))
+    model = weights_job.result()
+    cache_job.result()
+    pool.shutdown()
     tmpl = chat_template()
-    env, server_log = tpu_env(), LOG_DIR / "vllm.log"
+    server_log = LOG_DIR / "vllm.log"
 
     def start(a):
         if not install_vllm_tpu(a["ver"]):          # fallback version, installed on first use
             return None
-        log(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
-            f" log: {server_log})")
+        cached = fetch_xla_cache(a["ver"])
+        log(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  ("
+            + ("loading the weights and the compiled graphs: a few min" if cached else
+               "loading the weights, then compiling TPU graphs: ~20-40 min") + f"; log: {server_log})")
         log(f"   {a['seqs']} requests at a time, prefix caching off" if a["seqs"] > 1 else
             "   one request at a time" + (", prefix caching on" if a["ver"] != VLLM_TPU_FALLBACK else ""))
-        proc = popen_stamped(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl, a["seqs"]), server_log, env=env)
+        proc = popen_stamped(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl, a["seqs"]), server_log,
+                             env=tpu_env(a["ver"]))
         proc.check_parallel = a["seqs"]
         return proc
 
