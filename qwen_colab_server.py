@@ -79,7 +79,14 @@ TPU_HF_REPO = "Qwen/Qwen3.8-27B"
 # is the version the recipe tested, so it is the fallback.
 VLLM_TPU_FALLBACK = "0.28.0"
 TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
-TPU_SEQS    = 4
+# Requests decoded together: one, with prefix caching on; vLLM queues the others. With prefix caching
+# on, vllm-tpu mixes up this hybrid model's requests that run together: most stopped after 1-3 tokens
+# or came back garbled (0.34.0, 2 at once: 2 of 6 correct, 4 at once: 3 of 12, one at a time: 6 of 6;
+# tested 2026-12-06; tpu-inference #3735, open: same model, clean with prefix caching off).
+# QWEN_TPU_SEQS=4 runs 4 at once with prefix caching off instead (every turn re-reads the
+# conversation, ~5 s per 50k tokens); start-up then checks that answers given together are right,
+# and falls back to one at a time if not.
+TPU_SEQS    = max(1, int(os.environ.get("QWEN_TPU_SEQS", "1")))
 
 
 # ----------------------------- platform, secrets, helpers ------------------
@@ -521,15 +528,17 @@ def install_tpu_weights(py):
     return dest
 
 
-def tpu_server_cmd(ver, model, ctx, tmpl):
+def tpu_server_cmd(ver, model, ctx, tmpl, seqs=TPU_SEQS):
     cmd = [str(tpu_py(ver)), "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
            "--served-model-name", MODEL_ALIAS, "--host", "127.0.0.1", "--port", str(PORT),
            "--api-key", API_KEY, "--tensor-parallel-size", "8",
-           "--max-model-len", str(ctx), "--max-num-seqs", str(TPU_SEQS),
+           "--max-model-len", str(ctx), "--max-num-seqs", str(seqs),
            "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
            "--limit-mm-per-prompt", json.dumps({"image": 0, "video": 0})]   # text only: ~10 min less compiling
-    if ver != VLLM_TPU_FALLBACK:            # reuse earlier turns' prompt (0.28.0 has it off for this model)
+    if seqs == 1 and ver != VLLM_TPU_FALLBACK:   # reuse earlier turns' prompt (0.28.0 has it off for this model)
         cmd += ["--enable-prefix-caching"]
+    else:                                   # it mixes up requests run together (see TPU_SEQS)
+        cmd += ["--no-enable-prefix-caching"]
     if tmpl:
         cmd += ["--chat-template", str(tmpl)]
     return cmd
@@ -665,6 +674,37 @@ def self_test(proc, timeout=600):
     return proc.poll() is None
 
 
+def parallel_ok(n, rounds=3):
+    """n different requests at once, 3 times: each must come back exactly right. Catches a server that
+    mixes up requests decoded in one batch (see TPU_SEQS)."""
+    def one(i, out):
+        word = f"marker{secrets.token_hex(3)}"
+        body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 400, "temperature": 0,
+                           "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user",
+                           "content": f"{secrets.token_hex(40)}\nFirst write the word {word}. Then count from 1"
+                                      " to 60, one number per line, nothing else."}]}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body, headers={
+            "Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                text = json.load(r)["choices"][0]["message"]["content"] or ""
+        except Exception as e:
+            out[i] = f"failed ({e})"
+            return
+        nums = [l.strip() for l in text.splitlines() if l.strip().isdigit()]
+        out[i] = None if word in text and nums == [str(k) for k in range(1, 61)] else repr(text[:80])
+    for _ in range(rounds):
+        out = {}
+        ts = [threading.Thread(target=one, args=(i, out)) for i in range(n)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        bad = {i: v for i, v in out.items() if v}
+        if bad:
+            log(f"!! {len(bad)} of {n} requests answered together came back wrong, e.g. {next(iter(bad.values()))}")
+            return False
+    return True
+
+
 def up(proc, timeout):
     """True once the server answers /health and passes the self-test. proc is None when start()
     could not launch anything (e.g. a vllm-tpu version failed to install)."""
@@ -678,6 +718,12 @@ def up(proc, timeout):
     if not self_test(proc):
         return False
     log(f"   test request{'' if NATIVE else 's'} answered in {time.time() - t1:.0f} s")
+    n = getattr(proc, "check_parallel", 0)
+    if n > 1:
+        if not parallel_ok(n):
+            log("!! this server mixes up requests run together; next: one at a time")
+            return False
+        log(f"   {n} requests at once: all answered correctly")
     return True
 
 
@@ -972,10 +1018,15 @@ def main_tpu():
             return None
         log(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  (first start compiles TPU graphs: ~20-40 min;"
             f" log: {server_log})")
-        return popen_stamped(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl), server_log, env=env)
+        log(f"   {a['seqs']} requests at a time, prefix caching off" if a["seqs"] > 1 else
+            "   one request at a time" + (", prefix caching on" if a["ver"] != VLLM_TPU_FALLBACK else ""))
+        proc = popen_stamped(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl, a["seqs"]), server_log, env=env)
+        proc.check_parallel = a["seqs"]
+        return proc
 
     ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
-    attempts = [dict(ver=v, ctx=c, mtp=False) for v in vers for c in ctxs]
+    seqs = [TPU_SEQS] + ([1] if TPU_SEQS > 1 else [])   # batching that mixes up requests -> one at a time
+    attempts = [dict(ver=v, ctx=c, mtp=False, seqs=q) for v in vers for c in ctxs for q in seqs]
     serve(start, attempts, dict(quant="bf16", name=node_name("tpu")), server_log, timeout=5400)
 
 
