@@ -523,16 +523,19 @@ def test_a_subagent_never_pushes_a_sessions_cache_out_when_another_server_has_ro
     asyncio.run(run())
 
 
-def test_a_new_session_is_not_homed_where_it_would_push_out_a_cache(tmp_path):
+def test_a_new_session_goes_to_the_server_with_fewest_sessions_before_room(tmp_path):
     async def run():
         kaggle, colab = await FakeServer("kaggle").start(), await FakeServer("colab").start()
         rt, front, port, _ = await start_router(tmp_path, ("public", kaggle.url, 131072, 2),
                                                 ("qwen-colab-t4", colab.url, 49152, 2))
-        now = time.time()   # one 33k session on the T4; two on kaggle, with room for more
+        now = time.time()   # one 33k session on the T4 (no room for another); two on kaggle, with room
         rt.conversations.update({
             "t4": {"server": "qwen-colab-t4", "used": now, "prompt": 30000, "tokens": 33000},
             "k1": {"server": "public", "used": now, "prompt": 20000, "tokens": 22000},
             "k2": {"server": "public", "used": now, "prompt": 20000, "tokens": 22000}})
+        assert (await get(port, "/router/launch"))[1] == "qwen-colab-t4"   # fewest sessions wins
+        # with equal sessions, the one with room for a new session wins
+        rt.conversations.pop("k2"); rt.launches.clear()   # 1 session each
         assert (await get(port, "/router/launch"))[1] == "public"
         front.close()
     asyncio.run(run())

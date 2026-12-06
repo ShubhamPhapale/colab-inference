@@ -11,9 +11,9 @@ Servers: every online qwen-* machine on your tailnet, plus the public URL (COLAB
 ~/.config/colab-qwen/env). Checked when a shortcut starts, when a server stops answering, and every
 5 min while requests come in: never while idle, so it doesn't use up free ngrok's request quota.
 
-Each client launch (qpi, qclaude, ...) first gets a home server (GET /router/launch): one with room
-for a new session beside the conversations cached there, then the one with the fewest sessions on
-it, then the one with the most free room. With two empty servers, the first launch gets the larger
+Each client launch (qpi, qclaude, ...) first gets a home server (GET /router/launch): the one with the
+fewest sessions on it, then one with room for a new session beside the conversations cached there,
+then the one with the most free room. With two empty servers, the first launch gets the larger
 and the second the other. The launch is told that server's exact context and
 talks to /l/<launch>/...; its first agent-sized conversation (the session itself) runs on its home,
 and so does any later one with the same system prompt (the session after it compacted).
@@ -394,16 +394,16 @@ class Router:
                                         if c.get("prompt", 0) >= AGENT_TOKENS and not c.get("main"))
 
     async def launch(self, pin="", client=""):
-        """A home server for a new client launch: first one with room for a new session beside what is
-        cached there (no other session loses its cache), then the one with the fewest sessions on it (see
-        occupants), then the one with the most free room (its context less what its conversations hold). Its main conversation will run there, and the client is told its exact context.
+        """A home server for a new client launch: first the one with the fewest sessions on it (see
+        occupants), then one with room for a new session beside what is cached there (no other session
+        loses its cache), then the one with the most free room (its context less what its conversations hold). Its main conversation will run there, and the client is told its exact context.
         Returns (id, Server) or (None, None) if no server answers."""
         if time.monotonic() - self.refreshed > HELLO_REFRESH:
             await self.refresh()
         live = [s for s in self.servers.values() if s.healthy and pin in s.name]
         if not live:
             return None, None
-        home = min(live, key=lambda s: (self.load(s) + NEW_SESSION > s.ctx, self.occupants(s),
+        home = min(live, key=lambda s: (self.occupants(s), self.load(s) + NEW_SESSION > s.ctx,
                                         self.load(s) - s.ctx, s.name))
         lid = secrets.token_hex(4)
         now = time.time()
