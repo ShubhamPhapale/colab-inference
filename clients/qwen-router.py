@@ -59,7 +59,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "12"
+VERSION = "13"
 PORT = int(os.environ.get("QWEN_ROUTER_PORT", "18091"))
 SERVER_PORT = 8091                    # the servers' port on the tailnet (qwen_colab_server.py PORT)
 CFG = Path.home() / ".config" / "colab-qwen"
