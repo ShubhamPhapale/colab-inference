@@ -19,11 +19,11 @@ Secrets (Colab: key icon "Secrets"; Kaggle: Add-ons -> Secrets; elsewhere: env v
 Overrides (env vars or edit below): QWEN_QUANT=IQ3_XS  QWEN_CTX=32768  QWEN_REASONING=medium
                                     QWEN_NAME=my-t4 (tailnet name: qwen-my-t4)
                                     QWEN_LOG_DIR=/content/drive/MyDrive/qwen-logs (keep logs off the VM)
-                                    TPU: QWEN_VLLM_TPU=0.34.0 (pin a version; a new one compiles again)
+                                    TPU: QWEN_VLLM_TPU=latest (newest release; its first start compiles)
                                          QWEN_XLA_CACHE_REPO=you/repo (default <HF user>/qwen-tpu-xla-cache)
 """
 
-import glob, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
+import glob, hashlib, json, os, re, secrets, shutil, subprocess, sys, tarfile, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,10 +77,12 @@ MIN_GOOD_CTX = 32768        # agentic coding (opencode's prompt + tools ~10k) ne
 # 8-way tensor parallel. Recipe from github.com/ARahim3/kaggle-tpu-lab (MIT), without its MTP patch:
 # stock vllm-tpu 0.28.0 corrupts output with MTP on this model, so MTP stays off here.
 TPU_HF_REPO = "Qwen/Qwen3.8-27B"
-# The latest release first: 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention
-# models like this one (tpu-inference #3422). 0.28.0 re-reads the whole conversation every turn but
-# is the version the recipe tested, so it is the fallback.
-VLLM_TPU_FALLBACK = "0.28.0"
+# One tested release, so the compiled graphs kept in XLA_CACHE_REPO keep matching; a new release costs one
+# 20-40 min compile. 0.29+ caches earlier turns (prefix caching) for hybrid linear-attention models like
+# this one (tpu-inference #3422). No fallback to another version: 0.28.0 (the recipe's) died on its first
+# request at 262k and at 131k context (2026-12-08), after compiling ~10 min each; a failed install is
+# retried instead. QWEN_VLLM_TPU=latest takes the newest release on PyPI, or name a version.
+VLLM_TPU_VERSION = os.environ.get("QWEN_VLLM_TPU", "0.34.0")
 TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM holds it
 # Requests decoded together: one, with prefix caching on; vLLM queues the others. With prefix caching
 # on, vllm-tpu mixes up this hybrid model's requests that run together: most stopped after 1-3 tokens
@@ -90,7 +92,11 @@ TPU_CTX     = CTX or 262144                 # native context; 8 x 16 GB HBM hold
 # conversation, ~5 s per 50k tokens); start-up then checks that answers given together are right,
 # and falls back to one at a time if not.
 TPU_SEQS    = max(1, int(os.environ.get("QWEN_TPU_SEQS", "1")))
-VLLM_TPU_PIN = os.environ.get("QWEN_VLLM_TPU", "")      # default: the latest release
+# Kaggle: attach a copy of the weights (Add Input > Models, e.g. dangkhoa2016/qwen-qwen3-8-27b, a mirror
+# whose 18 safetensors are byte-identical to Hugging Face's) and they are read from there instead of
+# downloaded (34 min at 27 MB/s on 2026-12-08). Each file is checked against Hugging Face's SHA-256 first;
+# one that differs is downloaded instead. QWEN_VERIFY_WEIGHTS=0 skips the check.
+VERIFY_WEIGHTS = os.environ.get("QWEN_VERIFY_WEIGHTS", "1") != "0"
 # Compiling the TPU graphs is most of a first start (~20-40 min). vLLM keeps them in JAX's compilation
 # cache, but that is on the VM's disk, gone with the session. With an HF_TOKEN that can write, they are
 # also kept in this private Hugging Face repo (one folder per vllm-tpu version) and loaded at the next
@@ -493,7 +499,7 @@ def tpu_env(ver=None):
     return env
 
 
-def install_vllm_tpu(ver):
+def install_vllm_tpu(ver, tries=3):
     """vllm-tpu==ver in its own venv (kept across re-runs). Returns its python, or None if it failed."""
     py = tpu_py(ver)
     ok = [str(py), "-c", "import importlib.util as u; "
@@ -501,18 +507,23 @@ def install_vllm_tpu(ver):
     if py.exists() and subprocess.run(ok, capture_output=True).returncode == 0:
         return py
     venv = py.parent.parent
-    shutil.rmtree(venv, ignore_errors=True)
-    try:
-        sh([sys.executable, "-m", "pip", "install", "-q", "uv"])
-        sh([sys.executable, "-m", "uv", "venv", str(venv), "--python", sys.executable, "-q"])
-        # CPU torch: the default PyPI torch pulls ~3 GB of CUDA libraries a TPU never uses.
-        sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(py),
-            "--torch-backend=cpu", f"vllm-tpu=={ver}"])
-        subprocess.run(ok, check=True)
-        return py
-    except subprocess.CalledProcessError as e:
-        log(f"!! installing vllm-tpu {ver} failed ({e})")
-        return None
+    # A weight download running alongside can starve uv: at its default 30 s timeout one wheel timed out and
+    # the whole install failed (2026-12-08). Longer timeout, more retries, and whole-install retries, which
+    # reuse what is already downloaded. The cache sits on the venv's disk, so uv hard-links instead of copying.
+    env = dict(os.environ, UV_HTTP_TIMEOUT="300", UV_HTTP_RETRIES="8", UV_CACHE_DIR=str(ROOT / "uv-cache"))
+    for i in range(1, tries + 1):
+        shutil.rmtree(venv, ignore_errors=True)
+        try:
+            sh([sys.executable, "-m", "pip", "install", "-q", "uv"])
+            sh([sys.executable, "-m", "uv", "venv", str(venv), "--python", sys.executable, "-q"], env=env)
+            # CPU torch: the default PyPI torch pulls ~3 GB of CUDA libraries a TPU never uses.
+            sh([sys.executable, "-m", "uv", "pip", "install", "--python", str(py),
+                "--torch-backend=cpu", f"vllm-tpu=={ver}"], env=env)
+            subprocess.run(ok, check=True)
+            return py
+        except subprocess.CalledProcessError as e:
+            log(f"!! installing vllm-tpu {ver} failed, try {i} of {tries} ({e})")
+    return None
 
 
 def tpu_devices(py):
@@ -533,14 +544,70 @@ def tpu_devices(py):
     return n, kind
 
 
+def hf_repo_files(repo):
+    """{path: entry} for the repo's files, from Hugging Face's API; LFS entries carry the SHA-256."""
+    req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}/tree/main", headers=(
+        {"Authorization": f"Bearer {secret('HF_TOKEN')}"} if secret("HF_TOKEN") else {}))
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return {f["path"]: f for f in json.load(r) if f.get("type") == "file"}
+
+
+def attached_weights(want):
+    """A folder under /kaggle/input (a Kaggle model or dataset) holding every safetensors file in `want`
+    at its exact size, or None."""
+    for idx in sorted(glob.glob("/kaggle/input/**/model.safetensors.index.json", recursive=True)):
+        d = Path(idx).parent
+        if all((d / n).is_file() and (d / n).stat().st_size == f["size"] for n, f in want.items()):
+            return d
+    return None
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(16 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def install_tpu_weights():
-    # An attached Kaggle copy of Qwen/Qwen3.8-27B (any dataset named like qwen3-8-27b) skips the download.
-    for d in sorted(glob.glob("/kaggle/input/*") + glob.glob("/kaggle/input/datasets/*/*")):
-        if (re.search(r"qwen3[-_.]?8[-_.]?27b", Path(d).name, re.I) and Path(d, "config.json").exists()
-                and glob.glob(f"{d}/*.safetensors")):
-            log(f">> using the attached weights in {d}")
-            return Path(d)
     dest = ROOT / "models" / "Qwen3.8-27B"
+    try:
+        want = {n: f for n, f in hf_repo_files(TPU_HF_REPO).items() if n.endswith(".safetensors")}
+    except Exception as e:
+        log(f"!! could not list {TPU_HF_REPO} on Hugging Face ({e}); attached weights are not used")
+        want = {}
+    src = want and attached_weights(want)
+    if src:
+        dest.mkdir(parents=True, exist_ok=True)
+        bad = []
+        if VERIFY_WEIGHTS:
+            t0 = time.time()
+            log(f">> using the attached weights in {src}: checking their SHA-256 against Hugging Face's")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                sums = dict(zip(want, pool.map(lambda n: sha256(src / n), want)))
+            bad = [n for n, f in want.items() if sums[n] != (f.get("lfs") or {}).get("oid")]
+            log(f"   checked {len(want)} files in {time.time() - t0:.0f} s: "
+                + (f"{len(bad)} differ ({', '.join(bad)}), downloading those instead" if bad else "all match"))
+        else:
+            log(f">> using the attached weights in {src} (not checked: QWEN_VERIFY_WEIGHTS=0)")
+        for n in want:                              # the model folder: links to the attached files
+            link = dest / n
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            if n not in bad:
+                link.symlink_to(src / n)
+        # config, tokenizer, index from Hugging Face (small, and current), plus any file that differed
+        sh([hf_cli(), "download", TPU_HF_REPO, "--exclude", "*.safetensors", "--local-dir", str(dest)], env=hf_env())
+        if bad:
+            sh([hf_cli(), "download", TPU_HF_REPO, *bad, "--local-dir", str(dest)], env=hf_env())
+        return dest
+    if PLATFORM == "kaggle":
+        log("   tip: attach the weights as a Kaggle input (Add Input > Models: dangkhoa2016/qwen-qwen3-8-27b)"
+            " to skip this ~55 GB download")
+    for link in dest.glob("*.safetensors") if dest.exists() else []:
+        if link.is_symlink():                       # from an earlier run with attached weights
+            link.unlink()
     have = sum(f.stat().st_size for f in dest.glob("*.safetensors")) if dest.exists() else 0
     if shutil.disk_usage(ROOT).free + have < 60e9:
         sys.exit(f"!! {ROOT} has {shutil.disk_usage(ROOT).free / 1e9:.0f} GB free; the bf16 weights need ~56 GB.")
@@ -576,6 +643,7 @@ api.upload_folder(repo_id=repo, folder_path=folder, path_in_repo=ver, allow_patt
                   commit_message=f"vllm-tpu {ver}: {len(names)} compiled graphs")
 """
 XLA = {}                                    # vllm-tpu version -> (repo, names already in the repo)
+XLA_FETCHED = {}                            # vllm-tpu version -> graphs fetched at start
 
 
 def xla_files(ver):
@@ -587,7 +655,7 @@ def xla_files(ver):
 def fetch_xla_cache(ver):
     """Download the compiled graphs earlier sessions kept for this vllm-tpu version. Returns True if any."""
     if ver in XLA:
-        return bool(XLA[ver][1])
+        return XLA_FETCHED.get(ver, 0) > 0
     if not secret("HF_TOKEN"):
         log("   no HF_TOKEN: compiled TPU graphs are not kept between sessions, so every start compiles"
             " (~20-40 min). An HF_TOKEN with write access makes later starts skip it.")
@@ -606,10 +674,11 @@ def fetch_xla_cache(ver):
         return False
     have = xla_files(ver)
     XLA[ver] = (m[1], set(have))
+    XLA_FETCHED[ver] = len(have)
     if have:
         size = sum(f.stat().st_size for f in have.values())
         log(f">> {len(have)} compiled TPU graphs for vllm-tpu {ver} ({size / 1e9:.1f} GB) from hf.co/{m[1]}"
-            f" in {time.time() - t0:.0f} s: no compiling")
+            f" in {time.time() - t0:.0f} s")
     else:
         log(f"   no compiled TPU graphs for vllm-tpu {ver} in hf.co/{m[1]} yet: this start compiles them"
             " (~20-40 min) and saves them there as they finish")
@@ -641,6 +710,11 @@ def keep_xla_cache(ver):
                 f" {r.stderr.strip()[-300:]}")
 
 
+def prefix_caching_ok(ver):
+    """0.29+ caches earlier turns for this hybrid model (tpu-inference #3422); 0.28 has it off."""
+    return tuple(int(x) for x in re.findall(r"\d+", ver)[:2]) >= (0, 29)
+
+
 def tpu_server_cmd(ver, model, ctx, tmpl, seqs=TPU_SEQS):
     cmd = [str(tpu_py(ver)), "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
            "--served-model-name", MODEL_ALIAS, "--host", "127.0.0.1", "--port", str(PORT),
@@ -648,7 +722,7 @@ def tpu_server_cmd(ver, model, ctx, tmpl, seqs=TPU_SEQS):
            "--max-model-len", str(ctx), "--max-num-seqs", str(seqs),
            "--reasoning-parser", "qwen3", "--enable-auto-tool-choice", "--tool-call-parser", "qwen3_coder",
            "--limit-mm-per-prompt", json.dumps({"image": 0, "video": 0})]   # text only: ~10 min less compiling
-    if seqs == 1 and ver != VLLM_TPU_FALLBACK:   # reuse earlier turns' prompt (0.28.0 has it off for this model)
+    if seqs == 1 and prefix_caching_ok(ver):   # reuse earlier turns' prompt
         cmd += ["--enable-prefix-caching"]
     else:                                   # it mixes up requests run together (see TPU_SEQS)
         cmd += ["--no-enable-prefix-caching"]
@@ -1116,17 +1190,17 @@ def main_gpu():
 def main_tpu():
     log(f">> {PLATFORM}: TPU found -> vllm-tpu (installing)  [workdir {ROOT}]")
     hf_cli()                                          # hf and uv, before the threads below use them
+    ver = latest_vllm_tpu() if VLLM_TPU_VERSION == "latest" else VLLM_TPU_VERSION
+    if not ver:
+        sys.exit("!! could not look up the latest vllm-tpu; set QWEN_VLLM_TPU to a version.")
     pool = ThreadPoolExecutor(max_workers=2)
-    weights_job = pool.submit(install_tpu_weights)    # the ~55 GB download is the longest step: start it now
-    vers = list(dict.fromkeys(v for v in (VLLM_TPU_PIN or latest_vllm_tpu(), VLLM_TPU_FALLBACK) if v))
-    cache_job = pool.submit(fetch_xla_cache, vers[0])  # graphs compiled by earlier sessions
+    weights_job = pool.submit(install_tpu_weights)    # attached (checked) or downloaded: start it now
+    cache_job = pool.submit(fetch_xla_cache, ver)     # graphs compiled by earlier sessions
     t0 = time.time()
-    while vers and not install_vllm_tpu(vers[0]):     # newest that installs; older ones only if needed
-        vers.pop(0)
-    if not vers:
-        sys.exit("!! could not install any vllm-tpu version; see the output above.")
-    log(f">> vllm-tpu {vers[0]} installed in {time.time() - t0:.0f} s")
-    n, kind = tpu_devices(tpu_py(vers[0]))
+    if not install_vllm_tpu(ver):
+        sys.exit(f"!! could not install vllm-tpu {ver}; see the output above.")
+    log(f">> vllm-tpu {ver} installed in {time.time() - t0:.0f} s")
+    n, kind = tpu_devices(tpu_py(ver))
     log(f">> {PLATFORM}: {n}x {kind}  ->  {TPU_HF_REPO} bf16 @ {TPU_CTX} ctx")
     model = weights_job.result()
     cache_job.result()
@@ -1135,14 +1209,12 @@ def main_tpu():
     server_log = LOG_DIR / "vllm.log"
 
     def start(a):
-        if not install_vllm_tpu(a["ver"]):          # fallback version, installed on first use
-            return None
         cached = fetch_xla_cache(a["ver"])
         log(f">> vllm-tpu {a['ver']} ctx={a['ctx']}  ("
             + ("loading the weights and the compiled graphs: a few min" if cached else
                "loading the weights, then compiling TPU graphs: ~20-40 min") + f"; log: {server_log})")
         log(f"   {a['seqs']} requests at a time, prefix caching off" if a["seqs"] > 1 else
-            "   one request at a time" + (", prefix caching on" if a["ver"] != VLLM_TPU_FALLBACK else ""))
+            "   one request at a time" + (", prefix caching on" if prefix_caching_ok(a["ver"]) else ""))
         proc = popen_stamped(tpu_server_cmd(a["ver"], model, a["ctx"], tmpl, a["seqs"]), server_log,
                              env=tpu_env(a["ver"]))
         proc.check_parallel = a["seqs"]
@@ -1150,7 +1222,7 @@ def main_tpu():
 
     ctxs = [TPU_CTX] + ([131072] if TPU_CTX > 131072 else [])   # out of HBM at full context -> smaller
     seqs = [TPU_SEQS] + ([1] if TPU_SEQS > 1 else [])   # batching that mixes up requests -> one at a time
-    attempts = [dict(ver=v, ctx=c, mtp=False, seqs=q) for v in vers for c in ctxs for q in seqs]
+    attempts = [dict(ver=ver, ctx=c, mtp=False, seqs=q) for c in ctxs for q in seqs]
     serve(start, attempts, dict(quant="bf16", name=node_name("tpu")), server_log, timeout=5400)
 
 
